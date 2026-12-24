@@ -1,0 +1,12 @@
+runtime_jobs/*
+!runtime_jobs/.gitkeep
+models/*.task
+!models/.gitkeep
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
+.DS_Store

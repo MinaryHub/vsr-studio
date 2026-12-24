@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VSR Studio — 무음 영상·카메라 입모양 언어 및 발화 추정기</title>
+  <meta name="description" content="실시간 카메라 녹화 또는 무음 영상 업로드만으로 3D 입술 랜드마크와 비젬(Viseme) 동역학을 분석해 사용 언어와 발화 내용을 추정합니다." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='7' fill='%2314171A'/%3E%3Cpath d='M4 14C7.5 9.2 11 8.5 14 10.6C17 8.5 20.5 9.2 24 14C20.5 18.8 17 19.8 14 19.8C11 19.8 7.5 18.8 4 14Z' fill='none' stroke='%23F3F6F8' stroke-width='2' stroke-linejoin='round'/%3E%3Cpath d='M7.5 14C10.2 15.6 17.8 15.6 20.5 14' fill='none' stroke='%23D97706' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+KR:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+            <path d="M4 14C7.5 9.2 11 8.5 14 10.6C17 8.5 20.5 9.2 24 14C20.5 18.8 17 19.8 14 19.8C11 19.8 7.5 18.8 4 14Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" />
+            <path d="M7.5 14C10.2 15.6 17.8 15.6 20.5 14" stroke="#D97706" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">VSR Studio</h1>
+          <p class="brand-subtitle">무음 영상·카메라 입모양 기반 사용 언어 및 발화 추정기</p>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <span id="engineStatusLabel" class="engine-status" aria-live="polite">
+          <span class="status-dot" id="engineStatusDot"></span>
+          <span id="engineStatusText">시스템 확인 중…</span>
+        </span>
+        <button type="button" id="toggleSettingsBtn" class="btn btn-secondary btn-sm" aria-expanded="false" aria-controls="settingsDrawer">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="10" cy="10" r="2.6" />
+            <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke-linecap="round" />
+          </svg>
+          AI 엔진 설정
+        </button>
+      </div>
+    </div>
+
+    <div id="settingsDrawer" class="settings-drawer" hidden>
+      <div class="settings-inner">
+        <div class="settings-col">
+          <label for="geminiApiKeyInput" class="field-label">Google Gemini API Key <span class="label-hint">(선택 · 브라우저 세션에만 저장)</span></label>
+          <div class="key-input-row">
+            <input type="password" id="geminiApiKeyInput" class="text-input mono" placeholder="AIza... 또는 유효한 Gemini API 키 입력" autocomplete="off" />
+            <button type="button" id="verifyKeyBtn" class="btn btn-secondary">키 검증·적용</button>
+            <button type="button" id="clearKeyBtn" class="btn btn-ghost">초기화</button>
+          </div>
+          <p id="keyVerifyMessage" class="field-note">키가 없으면 로컬 MediaPipe 3D 입술 동역학 + 다국어 비젬 사전(DTW) 엔진으로 즉시 분석합니다.</p>
+        </div>
+        <div class="settings-col settings-col-narrow">
+          <label for="modelSelect" class="field-label">분석 엔진 / 모델</label>
+          <select id="modelSelect" class="select-input">
+            <option value="auto:gemini-4-neon">자동 하이브리드 (gemini-4-neon 우선)</option>
+            <option value="auto:gemini-helium">자동 하이브리드 (gemini-helium 경량)</option>
+            <option value="auto:gemini-4-carbon">자동 하이브리드 (gemini-4-carbon 심층)</option>
+            <option value="local:none">로컬 3D 조음 동역학 전용</option>
+          </select>
+          <p class="field-note">모든 영상은 분석 전 서버에서 <code>ffmpeg -an</code>으로 오디오를 물리 제거합니다.</p>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-container">
+    <!-- Input Workbench Section -->
+    <section class="panel input-panel" aria-label="영상 입력 선택">
+      <div class="panel-header-row">
+        <div class="tab-bar" role="tablist" aria-label="입력 방식">
+          <button type="button" role="tab" id="tabUpload" class="tab-btn active" aria-selected="true" aria-controls="panelUpload">무음 영상 업로드</button>
+          <button type="button" role="tab" id="tabCamera" class="tab-btn" aria-selected="false" aria-controls="panelCamera">실시간 카메라 녹화</button>
+          <button type="button" role="tab" id="tabSamples" class="tab-btn" aria-selected="false" aria-controls="panelSamples">샘플 무음 영상</button>
+        </div>
+        <span class="audio-guarantee">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path d="M2.5 6.2H5l3.5-3v9.6L5 9.8H2.5z" stroke-linejoin="round" />
+            <path d="M11 6l3 4M14 6l-3 4" stroke-linecap="round" />
+          </svg>
+          오디오 트랙 자동 제거 · 시각 정보만 분석
+        </span>
+      </div>
+
+      <!-- Tab 1: Upload -->
+      <div id="panelUpload" class="tab-panel" role="tabpanel" aria-labelledby="tabUpload">
+        <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="분석할 영상을 끌어 놓거나 클릭하여 선택">
+          <input type="file" id="videoFileInput" accept="video/*,.mp4,.webm,.mov,.m4v,.avi,.mkv" hidden />
+          <div class="drop-icon" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M14 18V6M14 6l-4.5 4.5M14 6l4.5 4.5" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M5 17v3a2 2 0 002 2h14a2 2 0 002-2v-3" stroke-linecap="round" />
+            </svg>
+          </div>
+          <div class="drop-copy">
+            <p class="drop-title" id="uploadPrimaryLabel">여기에 영상을 끌어다 놓거나 클릭해 선택하세요</p>
+            <p class="drop-hint" id="uploadSecondaryLabel">MP4, WebM, MOV, AVI · 최대 60MB (20초 자동 트리밍 · 소리가 있어도 물리 제거 후 분석)</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Live Silent Camera -->
+      <div id="panelCamera" class="tab-panel" role="tabpanel" aria-labelledby="tabCamera" hidden>
+        <div class="camera-grid">
+          <div class="camera-stage">
+            <video id="cameraPreview" autoplay muted playsinline></video>
+            <canvas id="cameraGuideCanvas"></canvas>
+            <div class="camera-badge-row">
+              <span id="camRecIndicator" class="rec-indicator" hidden>
+                <span class="rec-dot"></span>
+                <span id="camTimerText" class="mono">00:00.0</span>
+              </span>
+              <span class="cam-silent-tag">마이크 OFF · 영상만 녹화</span>
+            </div>
+            <div id="cameraFallback" class="camera-fallback" hidden>
+              <p class="fallback-title">카메라를 열 수 없습니다</p>
+              <p id="cameraFallbackMsg" class="fallback-desc">브라우저 권한이 차단되었거나 현재 원격 미리보기 환경에 웹캠 장치가 없습니다. 대신 '무음 영상 업로드'나 '샘플 무음 영상' 탭을 이용해 주세요.</p>
+            </div>
+          </div>
+          <div class="camera-controls">
+            <h3>정면 입모양 촬영 가이드</h3>
+            <ul class="guide-list">
+              <li>얼굴을 가이드 타원 안에 두고 입술이 조명을 고르게 받도록 맞춰 주세요.</li>
+              <li>녹화 시 마이크는 요청하지 않으며, 순수 비디오 프레임만 캡처됩니다.</li>
+              <li>짧은 한 문장(2~8초)을 또렷하게 발음하면 비젬 분할이 더욱 선명해집니다.</li>
+            </ul>
+            <div class="cam-btn-row">
+              <button type="button" id="startCameraBtn" class="btn btn-secondary">카메라 켜기</button>
+              <button type="button" id="recordToggleBtn" class="btn btn-amber" disabled>녹화 시작</button>
+            </div>
+            <p id="cameraStatusText" class="field-note">대기 중 — '카메라 켜기'를 눌러 무음 촬영을 준비하세요.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Built-in Silent Samples -->
+      <div id="panelSamples" class="tab-panel" role="tabpanel" aria-labelledby="tabSamples" hidden>
+        <div id="samplesGrid" class="samples-grid">
+          <p class="field-note">샘플 목록을 불러오는 중…</p>
+        </div>
+      </div>
+
+      <!-- Shared Options & Analyze Action Bar -->
+      <div class="options-bar">
+        <div class="option-field">
+          <label for="languageHintSelect" class="field-label">언어 힌트</label>
+          <select id="languageHintSelect" class="select-input">
+            <option value="auto">자동 감지 (권장)</option>
+            <option value="ko">한국어 (Korean)</option>
+            <option value="en">영어 (English)</option>
+            <option value="ja">일본어 (Japanese)</option>
+            <option value="zh">중국어 (Chinese)</option>
+            <option value="es">스페인어 (Spanish)</option>
+          </select>
+        </div>
+        <div class="option-field option-grow">
+          <label for="contextHintInput" class="field-label">상황·주제 힌트 <span class="label-hint">(선택 · Gemini VLM 추론 정확도 향상)</span></label>
+          <input type="text" id="contextHintInput" class="text-input" placeholder="예: 인사말, 인터뷰 답변, 카페 주문 등" maxlength="120" />
+        </div>
+        <div class="option-action">
+          <button type="button" id="analyzeBtn" class="btn btn-primary btn-lg" disabled>
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+              <circle cx="9" cy="9" r="5.5" />
+              <path d="M13.2 13.2L17 17" stroke-linecap="round" />
+            </svg>
+            입모양 분석 시작
+          </button>
+        </div>
+      </div>
+
+      <!-- Error / Warning Banner -->
+      <div id="alertBanner" class="alert-banner" role="alert" hidden></div>
+
+      <!-- Progress Bar -->
+      <div id="progressPanel" class="progress-panel" hidden>
+        <div class="progress-top">
+          <span id="progressTitle" class="progress-title">분석 준비 중…</span>
+          <span id="progressStepText" class="mono muted">STEP 1 / 3</span>
+        </div>
+        <div class="progress-track">
+          <div id="progressBarFill" class="progress-fill"></div>
+        </div>
+        <div class="progress-steps">
+          <span class="pstep" id="pstep1">01 오디오 제거 · CFR 정규화</span>
+          <span class="pstep" id="pstep2">02 MediaPipe 3D 입술·비젬 추출</span>
+          <span class="pstep" id="pstep3">03 언어 및 발화 문장 추정</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Initial Pipeline Overview (Hidden once result loads) -->
+    <section id="emptyOverview" class="overview-strip" aria-label="분석 파이프라인 소개">
+      <article class="overview-item">
+        <span class="overview-num mono">01</span>
+        <h3>물리적 무음 정규화</h3>
+        <p>업로드한 영상이나 카메라 녹화본에서 <code>ffmpeg -an</code>으로 오디오 트랙을 완전히 제거한 뒤 24 FPS 정속 비디오로 변환합니다.</p>
+      </article>
+      <article class="overview-item">
+        <span class="overview-num mono">02</span>
+        <h3>3D 입술·비젬 동역학 계측</h3>
+        <p>MediaPipe FaceLandmarker가 40개 내·외곽 입술 랜드마크와 블렌드셰이프를 프레임 단위로 추적해 MAR·원순·평순·양순 폐쇄를 분리합니다.</p>
+      </article>
+      <article class="overview-item">
+        <span class="overview-num mono">03</span>
+        <h3>사용 언어 및 발화 문장 추정</h3>
+        <p>로컬 비젬 DTW 사전 엔진으로 즉시 추정하며, Gemini API 키를 연결하면 Gemini 4 VLM이 자유 문장과 동형입모양 후보를 정밀 판독합니다.</p>
+      </article>
+    </section>
+
+    <!-- Results Workspace -->
+    <div id="resultsSection" class="results-section" hidden>
+      <!-- Upper 2-Column Split: Optical Video Stage + Estimation Report -->
+      <div class="results-top-grid">
+        <!-- Optical Lip-Tracking Stage -->
+        <section class="panel stage-panel" aria-label="입술 랜드마크 추적 영상">
+          <div class="panel-subhead">
+            <div>
+              <h2>광학 입술 추적 스테이지</h2>
+              <p id="videoMetaSummary" class="muted mono small-meta">-</p>
+            </div>
+            <span id="audioStrippedBadge" class="inline-meta-tag">오디오 스트림 0개 검증됨</span>
+          </div>
+
+          <div class="video-stage" id="videoStageContainer">
+            <video id="analysisVideo" muted playsinline controls preload="auto"></video>
+            <canvas id="lipOverlayCanvas"></canvas>
+            <div id="mouthZoomWrap" class="mouth-zoom-pip">
+              <div class="pip-label">3× 입모양 확대</div>
+              <canvas id="mouthZoomCanvas" width="160" height="106"></canvas>
+            </div>
+            <div id="liveHudPill" class="stage-hud mono">
+              <span id="hudTime">0.00s</span>
+              <span class="hud-sep">|</span>
+              <span id="hudMar">MAR 0.000</span>
+              <span class="hud-sep">|</span>
+              <span id="hudViseme" class="hud-viseme">휴지</span>
+            </div>
+          </div>
+
+          <div class="stage-toolbar">
+            <label class="toggle-chip">
+              <input type="checkbox" id="toggleOverlay" checked />
+              <span>입술 윤곽선</span>
+            </label>
+            <label class="toggle-chip">
+              <input type="checkbox" id="togglePip" checked />
+              <span>3× 확대 창</span>
+            </label>
+            <button type="button" id="openContactSheetBtn" class="btn btn-secondary btn-sm">콘택트 시트 보기</button>
+          </div>
+        </section>
+
+        <!-- Estimation Report Column -->
+        <div class="report-column">
+          <!-- Language Card -->
+          <section class="panel report-card" aria-label="추정 사용 언어">
+            <div class="card-kicker-row">
+              <span class="card-kicker">추정 사용 언어</span>
+              <span id="langConfidenceText" class="mono confidence-value">0%</span>
+            </div>
+            <div class="lang-hero-row">
+              <span id="primaryLangCode" class="lang-code-box mono">KO</span>
+              <h2 id="primaryLangName" class="lang-hero-title">-</h2>
+            </div>
+            <div id="langBarsContainer" class="prob-bars"></div>
+            <ul id="langReasonsList" class="reasoning-list"></ul>
+          </section>
+
+          <!-- Utterance Estimation Card -->
+          <section class="panel report-card" aria-label="추정 발화 내용">
+            <div class="card-kicker-row">
+              <span class="card-kicker">추정 발화 내용</span>
+              <span id="engineUsedBadge" class="engine-badge">-</span>
+            </div>
+
+            <blockquote id="primarySpeechText" class="speech-quote">-</blockquote>
+            <p id="translationRow" class="translation-line" hidden>
+              <span class="trans-label">한국어 의미</span>
+              <span id="translationText">-</span>
+            </p>
+            <p class="phonetic-line">
+              <span class="trans-label">시각 음소 열</span>
+              <span id="phoneticReadingText" class="mono">-</span>
+            </p>
+
+            <div class="tts-row">
+              <button type="button" id="speakBtn" class="btn btn-primary btn-sm">
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <path d="M3 8h3.2L10 4.5v11L6.2 12H3z" stroke-linejoin="round" />
+                  <path d="M13 7.5a3.5 3.5 0 010 5M15.4 5.4a6.5 6.5 0 010 9.2" stroke-linecap="round" />
+                </svg>
+                추정 음성으로 듣기
+              </button>
+              <button type="button" id="syncPlaySpeakBtn" class="btn btn-secondary btn-sm">영상과 싱크 재생</button>
+              <span id="speechConfidenceText" class="mono muted small-meta">추정 신뢰도 -</span>
+            </div>
+
+            <div class="alt-block">
+              <h3 class="sub-section-title">동형입모양(Homophene) 대안 후보</h3>
+              <ul id="alternativesList" class="alternatives-list"></ul>
+            </div>
+
+            <p id="analysisNoteText" class="report-footnote"></p>
+          </section>
+        </div>
+      </div>
+
+      <!-- Kinematics Waveform Panel -->
+      <section class="panel waveform-panel" aria-label="입술 조음 동역학 파형">
+        <div class="panel-subhead wrap-row">
+          <div>
+            <h2>입술 조음 동역학 파형</h2>
+            <p class="muted small-meta">파형을 클릭하거나 드래그하면 해당 시점의 영상과 확대 창으로 즉시 이동합니다.</p>
+          </div>
+          <div id="kinematicsStatsRow" class="stats-inline mono"></div>
+        </div>
+        <div class="waveform-legend">
+          <span class="leg-item"><span class="leg-swatch swatch-mar"></span>MAR (입 벌림)</span>
+          <span class="leg-item"><span class="leg-swatch swatch-pucker"></span>Pucker (원순 오므림)</span>
+          <span class="leg-item"><span class="leg-swatch swatch-spread"></span>Spread (평순 벌림)</span>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="kinematicsChart"></canvas>
+        </div>
+      </section>
+
+      <!-- Viseme Filmstrip Panel -->
+      <section class="panel filmstrip-panel" aria-label="입모양 비젬 필름스트립">
+        <div class="panel-subhead">
+          <h2>입모양 비젬 필름스트립</h2>
+          <span id="filmstripCountLabel" class="mono muted small-meta">0 구간</span>
+        </div>
+        <div id="visemeFilmstrip" class="filmstrip-scroll"></div>
+      </section>
+
+      <!-- Clickable Timeline Table Panel -->
+      <section class="panel timeline-panel" aria-label="구간별 입모양 발음 타임라인">
+        <div class="panel-subhead">
+          <h2>구간별 입모양–발음 타임라인</h2>
+          <span class="muted small-meta">행을 클릭하면 해당 구간으로 이동해 재생합니다.</span>
+        </div>
+        <div class="table-scroll">
+          <table class="timeline-table">
+            <thead>
+              <tr>
+                <th>구간</th>
+                <th>스냅샷</th>
+                <th>조음 분류 (비젬)</th>
+                <th>대응 음소</th>
+                <th>추정 단어/음절</th>
+                <th>신뢰도</th>
+              </tr>
+            </thead>
+            <tbody id="timelineTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Contact Sheet Modal -->
+  <div id="contactSheetModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="contactSheetTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="contactSheetTitle">시간순 입모양(Mouth ROI) 콘택트 시트</h2>
+        <button type="button" id="closeContactSheetBtn" class="btn btn-secondary btn-sm">닫기</button>
+      </div>
+      <p class="modal-desc">얼굴 기울기를 수평 보정해 잘라낸 입술 영역 시퀀스입니다. Gemini 4 멀티모달 판독 시 영상과 함께 시각 증거로 전달됩니다.</p>
+      <div class="modal-image-wrap">
+        <img id="contactSheetImg" alt="시간순 입모양 콘택트 시트" />
+      </div>
+    </div>
+  </div>
+
+  <footer class="app-footer">
+    <p>VSR Studio · 시각 입모양 추정 특성상 동형입모양(예: ㅁ/ㅂ/ㅍ, k/g)에 따른 오차가 존재할 수 있으며 결과는 확률적 추정치로 해석해야 합니다.</p>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
