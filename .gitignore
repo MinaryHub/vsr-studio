@@ -10,3 +10,6 @@ venv/
 .env
 .env.*
 .DS_Store
+public/
+node_modules/
+.vercel/

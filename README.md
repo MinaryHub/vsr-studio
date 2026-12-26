@@ -46,6 +46,14 @@ uvicorn backend.main:app --host 0.0.0.0 --port 8000
 
 브라우저에서 `http://localhost:8000`에 접속합니다.
 
+### Vercel 배포 (브라우저 WASM + Node.js 서버리스)
+
+Vercel 환경에서는 무거운 Python 바이너리(`mediapipe`/`opencv`/`ffmpeg`) 대신 **브라우저 MediaPipe Tasks Vision WASM**과 경량 **Node.js 서버리스 함수(`api/*.mjs`)**로 자동 전환됩니다.
+
+- 빌드 명령: `npm run build` (`scripts/vercel-build.mjs`가 `public/` 생성 및 `face_landmarker.task` 자동 포함)
+- 출력 디렉터리: `public`
+- 선택 환경 변수: `GOOGLE_API_KEY` (또는 `GEMINI_API_KEY`) — 설정 시 `/api/gemini-analyze`를 통해 Gemini 4 VLM 멀티모달 판독 활성화
+
 ### (선택) Gemini 4 VLM 고정밀 추론 연동
 
 환경 변수로 API 키를 지정하거나, 웹 화면 우측 상단 **`AI 엔진 설정`** 드로어에서 브라우저 세션에만 저장·검증해 사용할 수 있습니다.

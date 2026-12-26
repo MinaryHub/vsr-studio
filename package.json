@@ -1,0 +1,11 @@
+{
+  "name": "vsr-studio",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/vercel-build.mjs"
+  },
+  "dependencies": {
+    "@google/genai": "^3.12.0"
+  }
+}

@@ -40,6 +40,9 @@
     camGuideRaf: null,
     apiKey: sessionStorage.getItem("vsr_gemini_api_key") || "",
     envKeyValid: false,
+    runtimeMode: "fastapi",
+    samplesMap: {},
+    activeObjectUrl: null,
     analysisData: null,
     rafId: null,
     chartDragging: false,
@@ -163,12 +166,17 @@
     const modeVal = modelSelect.value;
     const useLocalOnly = modeVal.startsWith("local:");
     const hasValidGemini = Boolean(state.apiKey) || state.envKeyValid;
+    const isWasm = state.runtimeMode === "vercel_wasm";
     if (!useLocalOnly && hasValidGemini) {
       engineStatusDot.className = "status-dot ready-gemini";
-      engineStatusText.textContent = "Gemini 4 VLM + MediaPipe 3D 준비됨";
+      engineStatusText.textContent = isWasm
+        ? "Gemini 4 VLM + 브라우저 WASM 준비됨"
+        : "Gemini 4 VLM + MediaPipe 3D 준비됨";
     } else {
       engineStatusDot.className = "status-dot ready-local";
-      engineStatusText.textContent = "로컬 MediaPipe 3D 조음 엔진 준비됨";
+      engineStatusText.textContent = isWasm
+        ? "브라우저 MediaPipe WASM 3D 엔진 준비됨"
+        : "로컬 MediaPipe 3D 조음 엔진 준비됨";
     }
   }
 
@@ -181,7 +189,12 @@
     try {
       const res = await fetch("/api/status");
       const data = await res.json();
+      state.runtimeMode = data.mode || "fastapi";
       state.envKeyValid = Boolean(data.gemini_env_key_valid);
+      state.samplesMap = {};
+      (data.samples || []).forEach((s) => {
+        state.samplesMap[s.id] = s;
+      });
       updateHeaderStatus();
       renderSamples(data.samples || []);
     } catch (err) {
@@ -479,11 +492,101 @@
   analyzeBtn.addEventListener("click", async () => {
     showAlert("");
     const [engineMode, modelName] = modelSelect.value.split(":");
+    const resolvedModel = modelName === "none" ? "gemini-4-neon" : modelName;
+
+    // Vercel Browser WASM Mode (zero upload limit, client-side muted frame decoding)
+    if (state.runtimeMode === "vercel_wasm") {
+      if (!window.VSRBrowserEngine) {
+        showAlert("브라우저 MediaPipe WASM 엔진 스크립트를 불러오지 못했습니다.");
+        return;
+      }
+
+      let sourceUrl = "";
+      let sourceLabel = "무음 영상";
+      if (state.activeTab === "samples") {
+        const sample = state.samplesMap[state.selectedSampleId];
+        if (!sample || !sample.video_url) {
+          showAlert("선택한 샘플 영상 정보를 찾을 수 없습니다.");
+          return;
+        }
+        sourceUrl = sample.video_url;
+        sourceLabel = sample.title;
+      } else {
+        const fileOrBlob = state.activeTab === "camera" ? state.recordedBlob : state.selectedFile;
+        if (!fileOrBlob) return;
+        if (state.activeObjectUrl) {
+          URL.revokeObjectURL(state.activeObjectUrl);
+        }
+        state.activeObjectUrl = URL.createObjectURL(fileOrBlob);
+        sourceUrl = state.activeObjectUrl;
+        sourceLabel = state.activeTab === "camera" ? "실시간 카메라 녹화 (무음)" : fileOrBlob.name;
+      }
+
+      analyzeBtn.disabled = true;
+      try {
+        let data = await window.VSRBrowserEngine.analyzeVideo({
+          sourceUrl,
+          sourceLabel,
+          languageHint: languageHintSelect.value,
+          contextHint: contextHintInput.value.trim(),
+          onProgress: (step, pct, title) => setProgress(step, pct, title),
+        });
+
+        const hasValidGemini = Boolean(state.apiKey) || state.envKeyValid;
+        if (engineMode !== "local" && hasValidGemini) {
+          setProgress(3, 93, "Gemini 4 멀티모달 VLM으로 발화 문장을 정밀 판독 중…");
+          const headers = { "Content-Type": "application/json" };
+          if (state.apiKey) headers["X-Gemini-Api-Key"] = state.apiKey;
+          try {
+            const gemRes = await fetch("/api/gemini-analyze", {
+              method: "POST",
+              headers,
+              body: JSON.stringify({
+                model: resolvedModel,
+                language_hint: languageHintSelect.value,
+                context_hint: contextHintInput.value.trim(),
+                kinematics_summary: data.kinematics_summary,
+                viseme_segments: data.viseme_segments,
+                contact_sheet_b64: data.contact_sheet_b64,
+                keyframe_images_b64: data.keyframe_images_b64,
+              }),
+            });
+            const gemPayload = await gemRes.json();
+            if (gemRes.ok) {
+              data = window.VSRBrowserEngine.mergeGeminiResult(data, gemPayload);
+            } else {
+              data.gemini_warning = `Gemini VLM 호출에 실패하여 브라우저 동역학 엔진 결과로 표시합니다: ${gemPayload.detail || gemRes.status}`;
+            }
+          } catch (gemErr) {
+            data.gemini_warning = `Gemini VLM 연결 오류로 브라우저 동역학 엔진 결과로 표시합니다: ${gemErr.message}`;
+          }
+        }
+
+        setProgress(3, 100, "분석이 완료되었습니다.");
+        setTimeout(() => {
+          progressPanel.hidden = true;
+        }, 400);
+
+        if (data.gemini_warning) {
+          showAlert(data.gemini_warning, "warning");
+        }
+        state.analysisData = data;
+        renderResults(data);
+      } catch (err) {
+        progressPanel.hidden = true;
+        showAlert(err.message || "브라우저 영상 분석 중 오류가 발생했습니다.");
+      } finally {
+        updateAnalyzeButtonState();
+      }
+      return;
+    }
+
+    // Local FastAPI Backend Mode (ffmpeg -an + Python MediaPipe)
     const formData = new FormData();
     formData.append("language_hint", languageHintSelect.value);
     formData.append("context_hint", contextHintInput.value.trim());
     formData.append("engine_mode", engineMode);
-    formData.append("model", modelName === "none" ? "gemini-4-neon" : modelName);
+    formData.append("model", resolvedModel);
 
     if (state.activeTab === "samples") {
       formData.append("sample_id", state.selectedSampleId);
@@ -546,9 +649,12 @@
     const vm = data.video_meta;
     const ks = data.kinematics_summary;
     videoMetaSummary.textContent = `${data.source_label} · ${vm.width}×${vm.height} · ${vm.fps} FPS · ${vm.duration_sec.toFixed(2)}s`;
-    audioStrippedBadge.textContent = vm.had_original_audio
-      ? "원본 오디오 제거됨 (스트림 0개)"
-      : "무음 검증 완료 (스트림 0개)";
+    audioStrippedBadge.textContent =
+      state.runtimeMode === "vercel_wasm"
+        ? "오디오 디코딩 차단 (시각 프레임 전용)"
+        : vm.had_original_audio
+          ? "원본 오디오 제거됨 (스트림 0개)"
+          : "무음 검증 완료 (스트림 0개)";
 
     if (data.contact_sheet_url) {
       contactSheetImg.src = data.contact_sheet_url;
