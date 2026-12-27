@@ -1,0 +1,9 @@
+backend/
+tests/
+requirements.txt
+scripts/build_samples.py
+scripts/local-vercel-preview.mjs
+models/
+runtime_jobs/
+.pytest_cache/
+__pycache__/
