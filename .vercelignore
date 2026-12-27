@@ -7,3 +7,5 @@ models/
 runtime_jobs/
 .pytest_cache/
 __pycache__/
+run_windows.bat
+run_local.sh

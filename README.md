@@ -32,18 +32,24 @@
   - Ubuntu/Debian: `sudo apt-get update && sudo apt-get install -y ffmpeg`
   - macOS: `brew install ffmpeg`
 
-## 빠른 시작
+## 내 PC에 설치 및 빠른 실행
+
+### 1) Windows (원클릭 자동 설치·실행)
+
+```powershell
+git clone https://github.com/MinaryHub/vsr-studio.git
+cd vsr-studio
+.\run_windows.bat
+```
+
+(`run_windows.bat`을 탐색기에서 더블클릭해도 `.venv` 가상환경 생성, 패키지·모델 자동 설치 후 기본 브라우저가 자동으로 열립니다.)
+
+### 2) macOS / Linux (원클릭 자동 설치·실행)
 
 ```bash
 git clone https://github.com/MinaryHub/vsr-studio.git
 cd vsr-studio
-
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-
-# 서버 실행
-uvicorn backend.main:app --host 0.0.0.0 --port 8000
+./run_local.sh
 ```
 
 ### Vercel 배포 (브라우저 WASM + Node.js 서버리스)
