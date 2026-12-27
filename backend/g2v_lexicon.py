@@ -567,6 +567,60 @@ _RAW_LEXICON: list[dict[str, str]] = [
     {"lang": "ko", "text": "시작하겠습니다", "translation_ko": "시작하겠습니다", "roman": "si-jak-ha-get-seum-ni-da"},
     {"lang": "ko", "text": "확인해 보겠습니다", "translation_ko": "확인해 보겠습니다", "roman": "hwa-gin-hae bo-get-seum-ni-da"},
     {"lang": "ko", "text": "하나 둘 셋 넷 다섯", "translation_ko": "1, 2, 3, 4, 5", "roman": "ha-na dul set net da-seot"},
+    # Korean — Short Responses, Vowels & Articulation Checks
+    {"lang": "ko", "text": "아 에 이 오 우", "translation_ko": "모음 발음 (아·에·이·오·우)", "roman": "a e i o u"},
+    {"lang": "ko", "text": "아 이 우 에 오", "translation_ko": "모음 발음 (아·이·우·에·오)", "roman": "a i u e o"},
+    {"lang": "ko", "text": "가 나 다 라 마 바 사", "translation_ko": "자음 발음 (가~사)", "roman": "ga na da ra ma ba sa"},
+    {"lang": "ko", "text": "하나 둘 셋", "translation_ko": "1, 2, 3", "roman": "ha-na dul set"},
+    {"lang": "ko", "text": "테스트 중입니다", "translation_ko": "테스트 중입니다", "roman": "te-seu-teu jung-im-ni-da"},
+    {"lang": "ko", "text": "마이크 테스트 하나 둘 셋", "translation_ko": "마이크 테스트 1, 2, 3", "roman": "ma-i-keu te-seu-teu ha-na dul set"},
+    {"lang": "ko", "text": "잘 보이시나요", "translation_ko": "잘 보이시나요", "roman": "jal bo-i-si-na-yo"},
+    {"lang": "ko", "text": "네 맞습니다", "translation_ko": "네 맞습니다", "roman": "ne mat-seum-ni-da"},
+    {"lang": "ko", "text": "네 좋아요", "translation_ko": "네 좋아요", "roman": "ne jo-a-yo"},
+    {"lang": "ko", "text": "아니요 모르겠어요", "translation_ko": "아니요 모르겠어요", "roman": "a-ni-yo mo-reu-ge-sseo-yo"},
+    {"lang": "ko", "text": "잠시만요", "translation_ko": "잠시만요", "roman": "jam-si-man-yo"},
+    {"lang": "ko", "text": "알겠습니다", "translation_ko": "알겠습니다", "roman": "al-get-seum-ni-da"},
+    {"lang": "ko", "text": "그렇군요", "translation_ko": "그렇군요", "roman": "geu-reo-kun-yo"},
+    {"lang": "ko", "text": "정말 좋아요", "translation_ko": "정말 좋아요", "roman": "jeong-mal jo-a-yo"},
+    # Korean — Cafe, Restaurant & Shopping
+    {"lang": "ko", "text": "따뜻한 아메리카노 주세요", "translation_ko": "따뜻한 아메리카노 주세요", "roman": "tta-tteut-han a-me-ri-ka-no ju-se-yo"},
+    {"lang": "ko", "text": "따뜻한 라떼 한 잔 주세요", "translation_ko": "따뜻한 라떼 한 잔 주세요", "roman": "tta-tteut-han la-tte han jan ju-se-yo"},
+    {"lang": "ko", "text": "아이스 라떼 주세요", "translation_ko": "아이스 라떼 주세요", "roman": "a-i-seu la-tte ju-se-yo"},
+    {"lang": "ko", "text": "포장해 주세요", "translation_ko": "포장해 주세요", "roman": "po-jang-hae ju-se-yo"},
+    {"lang": "ko", "text": "매장에서 먹고 갈게요", "translation_ko": "매장에서 먹고 갈게요", "roman": "mae-jang-e-seo meok-go gal-ge-yo"},
+    {"lang": "ko", "text": "영수증 주세요", "translation_ko": "영수증 주세요", "roman": "yeong-su-jeung ju-se-yo"},
+    {"lang": "ko", "text": "카드로 계산할게요", "translation_ko": "카드로 계산할게요", "roman": "ka-deu-ro gye-san-hal-ge-yo"},
+    {"lang": "ko", "text": "주문하시겠어요", "translation_ko": "주문하시겠어요", "roman": "ju-mun-ha-si-ge-sseo-yo"},
+    {"lang": "ko", "text": "메뉴판 좀 보여 주세요", "translation_ko": "메뉴판 좀 보여 주세요", "roman": "me-nyu-pan jom bo-yeo ju-se-yo"},
+    {"lang": "ko", "text": "맛있게 드세요", "translation_ko": "맛있게 드세요", "roman": "ma-sit-ge deu-se-yo"},
+    {"lang": "ko", "text": "잘 먹겠습니다", "translation_ko": "잘 먹겠습니다", "roman": "jal meok-get-seum-ni-da"},
+    {"lang": "ko", "text": "잘 먹었습니다", "translation_ko": "잘 먹었습니다", "roman": "jal meo-geot-seum-ni-da"},
+    {"lang": "ko", "text": "오늘 점심 뭐 먹을까요", "translation_ko": "오늘 점심 뭐 먹을까요", "roman": "o-neul jeom-sim mwo meo-geul-kka-yo"},
+    {"lang": "ko", "text": "커피 한 잔 할까요", "translation_ko": "커피 한 잔 할까요", "roman": "keo-pi han jan hal-kka-yo"},
+    # Korean — Office, Meeting & Schedule
+    {"lang": "ko", "text": "회의 시작하겠습니다", "translation_ko": "회의 시작하겠습니다", "roman": "hoe-ui si-jak-ha-get-seum-ni-da"},
+    {"lang": "ko", "text": "화면 잘 보이시나요", "translation_ko": "화면 잘 보이시나요", "roman": "hwa-myeon jal bo-i-si-na-yo"},
+    {"lang": "ko", "text": "소리가 안 들려요", "translation_ko": "소리가 안 들려요", "roman": "so-ri-ga an deul-lyeo-yo"},
+    {"lang": "ko", "text": "마이크가 꺼져 있어요", "translation_ko": "마이크가 꺼져 있어요", "roman": "ma-i-keu-ga kkeo-jyeo i-sseo-yo"},
+    {"lang": "ko", "text": "질문 있으신가요", "translation_ko": "질문 있으신가요", "roman": "jil-mun i-sseu-sin-ga-yo"},
+    {"lang": "ko", "text": "자료 공유해 드리겠습니다", "translation_ko": "자료 공유해 드리겠습니다", "roman": "ja-ryo gong-yu-hae deu-ri-get-seum-ni-da"},
+    {"lang": "ko", "text": "잠시 후에 다시 연락드리겠습니다", "translation_ko": "잠시 후에 다시 연락드리겠습니다", "roman": "jam-si hu-e da-si yeol-lak-deu-ri-get-seum-ni-da"},
+    {"lang": "ko", "text": "오늘도 고생 많으셨습니다", "translation_ko": "오늘도 고생 많으셨습니다", "roman": "o-neul-do go-saeng ma-neu-syeot-seum-ni-da"},
+    {"lang": "ko", "text": "먼저 들어가 보겠습니다", "translation_ko": "먼저 들어가 보겠습니다", "roman": "meon-jeo deu-reo-ga bo-get-seum-ni-da"},
+    {"lang": "ko", "text": "시간 괜찮으세요", "translation_ko": "시간 괜찮으세요", "roman": "si-gan gwaen-cha-neu-se-yo"},
+    # Korean — Medical, Transit & Daily Life
+    {"lang": "ko", "text": "머리가 아파요", "translation_ko": "머리가 아파요", "roman": "meo-ri-ga a-pa-yo"},
+    {"lang": "ko", "text": "목이 많이 아파요", "translation_ko": "목이 많이 아파요", "roman": "mo-gi ma-ni a-pa-yo"},
+    {"lang": "ko", "text": "약국이 어디에 있나요", "translation_ko": "약국이 어디에 있나요", "roman": "yak-gu-gi eo-di-e in-na-yo"},
+    {"lang": "ko", "text": "지하철역이 어디예요", "translation_ko": "지하철역이 어디예요", "roman": "ji-ha-cheol-yeo-gi eo-di-ye-yo"},
+    {"lang": "ko", "text": "여기서 내려 주세요", "translation_ko": "여기서 내려 주세요", "roman": "yeo-gi-seo nae-ryeo ju-se-yo"},
+    {"lang": "ko", "text": "얼마나 걸리나요", "translation_ko": "얼마나 걸리나요", "roman": "eol-ma-na geol-li-na-yo"},
+    {"lang": "ko", "text": "천천히 가 주세요", "translation_ko": "천천히 가 주세요", "roman": "cheon-cheon-hi ga ju-se-yo"},
+    {"lang": "ko", "text": "연락 주세요", "translation_ko": "연락 주세요", "roman": "yeol-lak ju-se-yo"},
+    {"lang": "ko", "text": "조심히 들어가세요", "translation_ko": "조심히 들어가세요", "roman": "jo-sim-hi deu-reo-ga-se-yo"},
+    {"lang": "ko", "text": "오랜만이에요", "translation_ko": "오랜만이에요", "roman": "o-raen-ma-ni-e-yo"},
+    {"lang": "ko", "text": "생일 축하합니다", "translation_ko": "생일 축하합니다", "roman": "saeng-il chuk-ha-ham-ni-da"},
+    {"lang": "ko", "text": "화이팅", "translation_ko": "화이팅", "roman": "hwa-i-ting"},
     # English — Everyday & Conversational
     {"lang": "en", "text": "Hello", "translation_ko": "안녕하세요", "roman": "hə-loʊ"},
     {"lang": "en", "text": "Hello, nice to meet you", "translation_ko": "안녕하세요, 만나서 반갑습니다", "roman": "hə-loʊ naɪs tu miːt juː"},
@@ -666,27 +720,67 @@ def _build_compiled_lexicon() -> list[dict[str, Any]]:
 COMPILED_LEXICON: list[dict[str, Any]] = _build_compiled_lexicon()
 
 
+_DOMAIN_TOPIC_RULES: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
+    (("카페", "커피", "음료", "주문"), ("아메리카노", "라떼", "커피", "포장", "매장", "계산", "영수증", "주문", "물 좀")),
+    (("식당", "음식", "식사", "점심", "저녁"), ("점심", "먹", "식사", "메뉴판", "계산", "물 좀", "배고파")),
+    (("회의", "업무", "회사", "발표", "화상", "줌"), ("회의", "화면", "마이크", "소리", "질문", "자료", "확인", "시작", "고생", "수고")),
+    (("병원", "약국", "건강", "통증", "증상"), ("아파", "약국", "도와", "괜찮")),
+    (("교통", "택시", "길", "위치", "여행"), ("어디", "지하철", "내려", "걸리", "화장실", "사진")),
+    (("인사", "소개", "만남"), ("안녕", "반갑", "오랜만", "지내", "부탁", "감사", "고맙")),
+    (("테스트", "발음", "모음", "숫자"), ("아 에 이 오 우", "아 이 우 에 오", "가 나 다", "하나 둘", "테스트")),
+]
+
+
+def _is_pure_domain_label(text: str) -> bool:
+    norm = text.strip()
+    if len(norm) > 10:
+        return False
+    for topics, _ in _DOMAIN_TOPIC_RULES:
+        if any(norm == t or norm == f"{t} 상황" or norm == f"{t} 대화" or norm == f"{t} 주문" for t in topics):
+            return True
+    return False
+
+
+def score_domain_hint_bonus(phrase_text: str, context_hint: str) -> float:
+    """Return a small prior bonus when phrase_text matches a user's domain/topic hint."""
+    hint = (context_hint or "").strip().lower()
+    if not hint:
+        return 0.0
+    for topics, targets in _DOMAIN_TOPIC_RULES:
+        if any(t in hint for t in topics):
+            if any(tg in phrase_text for tg in targets):
+                return 0.055
+    return 0.0
+
+
 def parse_custom_candidates(context_hint: str, default_lang: str = "auto") -> list[dict[str, Any]]:
     """Extract optional user-supplied candidate phrases from context_hint.
 
-    Supports comma, slash, pipe, or semicolon-separated candidate phrases, or
-    explicit `후보: A, B` prefix.
+    Supports:
+    - Comma, slash, pipe, or semicolon-separated candidate phrases
+    - Explicit `후보: A, B` prefix
+    - Single target phrase entered directly (when not a short domain label like '카페 주문')
     """
     raw = (context_hint or "").strip()
     if not raw:
         return []
 
     # Strip optional prefix like "후보:" or "candidates:"
-    cleaned = re.sub(r"^(후보\s*문장|후보|선택지|candidates?)\s*[:：]\s*", "", raw, flags=re.IGNORECASE)
+    cleaned = re.sub(r"^(후보\s*문장|후보|선택지|문장|candidates?)\s*[:：]\s*", "", raw, flags=re.IGNORECASE)
     parts = [p.strip(" \"'“”‘’") for p in re.split(r"[,/|;\n]+", cleaned) if p.strip(" \"'“”‘’")]
 
-    # Treat as explicit candidate list when multiple items are separated OR prefixed with 후보:
     is_explicit_list = len(parts) >= 2 or cleaned != raw
     if not is_explicit_list:
-        return []
+        # If the user entered a single concrete utterance (not a generic topic tag), compile it too
+        if len(parts) == 1 and len(parts[0]) >= 2 and not _is_pure_domain_label(parts[0]):
+            custom_weight = 0.68
+        else:
+            return []
+    else:
+        custom_weight = 1.0
 
     out: list[dict[str, Any]] = []
-    for phrase in parts[:20]:
+    for phrase in parts[:24]:
         if len(phrase) < 2:
             continue
         has_hangul = any(0xAC00 <= ord(c) <= 0xD7A3 for c in phrase)
@@ -701,6 +795,7 @@ def parse_custom_candidates(context_hint: str, default_lang: str = "auto") -> li
             "translation_ko": phrase,
             "roman": "",
             "is_custom": True,
+            "custom_weight": custom_weight,
             **g2v,
         })
     return out

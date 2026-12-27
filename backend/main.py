@@ -23,7 +23,7 @@ from backend.gemini_lipreader import (
     resolve_api_key,
     verify_gemini_key,
 )
-from backend.lip_tracker import extract_lip_kinematics
+from backend.lip_tracker import build_mouth_roi_video, extract_lip_kinematics
 from backend.video_io import ffmpeg_available, normalize_to_silent_mp4
 from backend.viseme_analyzer import analyze_visemes_and_estimate
 
@@ -35,6 +35,7 @@ STATIC_DIR = BASE_DIR / "static"
 MODEL_PATH = MODELS_DIR / "face_landmarker.task"
 
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 SAMPLES_CATALOG: list[dict[str, Any]] = [
     {
@@ -67,7 +68,7 @@ SAMPLES_CATALOG: list[dict[str, Any]] = [
 ]
 
 _SAFE_JOB_RE = re.compile(r"^[a-f0-9]{12}$")
-_SAFE_MEDIA_FILES = {"silent.mp4", "contact_sheet.jpg"}
+_SAFE_MEDIA_FILES = {"silent.mp4", "mouth_roi.mp4", "contact_sheet.jpg"}
 
 app = FastAPI(
     title="VSR Studio — 무음 입모양 언어 및 발화 추정기",
@@ -76,6 +77,7 @@ app = FastAPI(
 )
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount("/models", StaticFiles(directory=str(MODELS_DIR)), name="models")
 
 
 def _cleanup_old_jobs(max_age_sec: float = 3600.0, max_jobs: int = 24) -> None:
@@ -105,7 +107,9 @@ def _ensure_sample_poster(sample_mp4: Path, poster_jpg: Path) -> None:
         ok, frame = cap.read()
         if ok and frame is not None:
             thumb = cv2.resize(frame, (360, 202), interpolation=cv2.INTER_AREA)
-            cv2.imwrite(str(poster_jpg), thumb, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+            enc_ok, buf = cv2.imencode(".jpg", thumb, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+            if enc_ok:
+                poster_jpg.write_bytes(buf.tobytes())
     finally:
         cap.release()
 
@@ -271,10 +275,17 @@ async def post_analyze(
                     gemini_warning = "서버 기본 Gemini API 키가 유효하지 않아 로컬 조음 동역학 엔진으로 대체 분석했습니다."
             else:
                 try:
+                    mouth_roi_path = build_mouth_roi_video(
+                        frames=kinematics["frames"],
+                        roi_buffers=kinematics["roi_buffers"],
+                        output_path=job_dir / "mouth_roi.mp4",
+                        fps=float(video_meta.get("fps") or 24.0),
+                    )
                     gem_resp = analyze_with_gemini(
                         api_key=api_key,
                         preferred_model=model,
                         silent_mp4_path=silent_path,
+                        mouth_roi_mp4_path=mouth_roi_path,
                         contact_sheet_b64=kinematics["contact_sheet_b64"],
                         kinematics_summary={**summary, "duration_sec": video_meta["duration_sec"]},
                         prosody=local_est["prosody"],

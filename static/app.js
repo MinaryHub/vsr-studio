@@ -87,6 +87,9 @@
   const startCameraBtn = el("startCameraBtn");
   const recordToggleBtn = el("recordToggleBtn");
   const cameraStatusText = el("cameraStatusText");
+  const camPoseChip = el("camPoseChip");
+  const camSizeChip = el("camSizeChip");
+  const camLightChip = el("camLightChip");
 
   const samplesGrid = el("samplesGrid");
   const languageHintSelect = el("languageHintSelect");
@@ -350,8 +353,63 @@
     if (f) handlePickedFile(f);
   });
 
-  // Live silent camera recording
-  function drawCameraGuide() {
+  // Live silent camera recording + real-time pose/lip/lighting HUD
+  const LIVE_OUTER_LIPS = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185];
+  const LIVE_INNER_LIPS = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 191];
+  let liveLandmarker = null;
+  let liveLandmarkerLoading = false;
+  let liveMonitorTimer = null;
+  let liveLastOverlay = null;
+  const liveLightCanvas = document.createElement("canvas");
+  liveLightCanvas.width = 64;
+  liveLightCanvas.height = 48;
+  const liveLightCtx = liveLightCanvas.getContext("2d", { willReadFrequently: true });
+
+  function setChipState(chipEl, text, status) {
+    if (!chipEl) return;
+    chipEl.textContent = text;
+    chipEl.classList.remove("ok", "warn");
+    if (status === "ok" || status === "warn") chipEl.classList.add(status);
+  }
+
+  function resetLiveQualityChips() {
+    setChipState(camPoseChip, "정면 각도: 대기", "");
+    setChipState(camSizeChip, "입술 크기: 대기", "");
+    setChipState(camLightChip, "조명 상태: 대기", "");
+    liveLastOverlay = null;
+  }
+
+  async function ensureLiveLandmarker() {
+    if (liveLandmarker || liveLandmarkerLoading) return liveLandmarker;
+    liveLandmarkerLoading = true;
+    const cdnBases = [
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18",
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0",
+    ];
+    for (const base of cdnBases) {
+      try {
+        const visionMod = await import(`${base}/vision_bundle.mjs`);
+        const FilesetResolver = visionMod.FilesetResolver;
+        const FaceLandmarker = visionMod.FaceLandmarker;
+        const fileset = await FilesetResolver.forVisionTasks(`${base}/wasm`);
+        liveLandmarker = await FaceLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: "/models/face_landmarker.task" },
+          runningMode: "VIDEO",
+          numFaces: 1,
+          outputFaceBlendshapes: false,
+          minFaceDetectionConfidence: 0.35,
+          minTrackingConfidence: 0.35,
+        });
+        break;
+      } catch (_err) {
+        // Try fallback CDN or run gracefully with static guide
+      }
+    }
+    liveLandmarkerLoading = false;
+    return liveLandmarker;
+  }
+
+  function drawCameraGuide(liveInfo) {
     const rect = cameraGuideCanvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     const dpr = window.devicePixelRatio || 1;
@@ -367,20 +425,140 @@
     const ry = rx * 1.32;
 
     ctx.save();
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.52)";
+    ctx.strokeStyle = liveInfo
+      ? liveInfo.poseOk
+        ? "rgba(16, 185, 129, 0.55)"
+        : "rgba(245, 158, 11, 0.72)"
+      : "rgba(255, 255, 255, 0.52)";
     ctx.lineWidth = 1.6;
     ctx.setLineDash([6, 5]);
     ctx.beginPath();
     ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Lip band guide inside lower third of oval
-    const lipY = cy + ry * 0.38;
-    ctx.strokeStyle = "rgba(246, 173, 85, 0.78)";
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([]);
-    ctx.strokeRect(cx - rx * 0.48, lipY - ry * 0.14, rx * 0.96, ry * 0.28);
+    if (liveInfo && liveInfo.lms && liveInfo.vw > 0 && liveInfo.vh > 0) {
+      // Map mirrored object-fit:cover coordinates onto canvas
+      const scale = Math.max(rect.width / liveInfo.vw, rect.height / liveInfo.vh);
+      const dispW = liveInfo.vw * scale;
+      const dispH = liveInfo.vh * scale;
+      const offX = (rect.width - dispW) * 0.5;
+      const offY = (rect.height - dispH) * 0.5;
+      const mapPt = (pt) => [offX + (1.0 - pt.x) * dispW, offY + pt.y * dispH];
+
+      ctx.setLineDash([]);
+      ctx.strokeStyle = liveInfo.poseOk ? "rgba(16, 185, 129, 0.92)" : "rgba(245, 158, 11, 0.92)";
+      ctx.lineWidth = 1.9;
+      ctx.beginPath();
+      LIVE_OUTER_LIPS.forEach((idx, k) => {
+        const [px, py] = mapPt(liveInfo.lms[idx]);
+        if (k === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.stroke();
+
+      ctx.strokeStyle = "rgba(251, 191, 36, 0.85)";
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      LIVE_INNER_LIPS.forEach((idx, k) => {
+        const [px, py] = mapPt(liveInfo.lms[idx]);
+        if (k === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.stroke();
+    } else {
+      // Static lip band guide inside lower third of oval
+      const lipY = cy + ry * 0.38;
+      ctx.strokeStyle = "rgba(246, 173, 85, 0.78)";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([]);
+      ctx.strokeRect(cx - rx * 0.48, lipY - ry * 0.14, rx * 0.96, ry * 0.28);
+    }
     ctx.restore();
+  }
+
+  function startLiveCameraMonitor() {
+    stopLiveCameraMonitor();
+    ensureLiveLandmarker();
+    let lastTs = -1;
+    liveMonitorTimer = setInterval(() => {
+      if (!state.cameraStream || state.activeTab !== "camera" || cameraPreview.readyState < 2) return;
+      const vw = cameraPreview.videoWidth || 0;
+      const vh = cameraPreview.videoHeight || 0;
+      if (!vw || !vh) return;
+
+      // Measure mean brightness around central region
+      let luma = 128;
+      try {
+        liveLightCtx.drawImage(cameraPreview, 0, 0, 64, 48);
+        const data = liveLightCtx.getImageData(16, 12, 32, 24).data;
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          sum += data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114;
+        }
+        luma = sum / (data.length / 4);
+      } catch (_e) {}
+
+      if (luma < 65) {
+        setChipState(camLightChip, "조명: 다소 어두움", "warn");
+      } else if (luma > 240) {
+        setChipState(camLightChip, "조명: 역광/과노출", "warn");
+      } else {
+        setChipState(camLightChip, "조명: 양호", "ok");
+      }
+
+      if (!liveLandmarker) {
+        drawCameraGuide(null);
+        return;
+      }
+
+      const nowMs = Math.max(lastTs + 1, Math.round(performance.now()));
+      lastTs = nowMs;
+      try {
+        const res = liveLandmarker.detectForVideo(cameraPreview, nowMs);
+        if (!res.faceLandmarks || !res.faceLandmarks.length) {
+          setChipState(camPoseChip, "얼굴 미감지 — 화면 중앙 배치", "warn");
+          setChipState(camSizeChip, "입술 크기: 미감지", "warn");
+          liveLastOverlay = null;
+          drawCameraGuide(null);
+          return;
+        }
+        const lms = res.faceLandmarks[0];
+        const dLeft = Math.abs(lms[1].x - lms[234].x);
+        const dRight = Math.abs(lms[454].x - lms[1].x);
+        const yaw = (dLeft - dRight) / Math.max(dLeft + dRight, 1e-4);
+        const yawAbs = Math.abs(yaw);
+        const poseOk = yawAbs <= 0.24;
+        const approxDeg = Math.round(yawAbs * 48);
+
+        if (poseOk) {
+          setChipState(camPoseChip, `정면 각도: 양호 (${approxDeg}°)`, "ok");
+        } else {
+          setChipState(camPoseChip, `측면 주의 (${approxDeg}° · 정면 응시)`, "warn");
+        }
+
+        const lipPx = Math.round(Math.hypot((lms[291].x - lms[61].x) * vw, (lms[291].y - lms[61].y) * vh));
+        if (lipPx >= 48) {
+          setChipState(camSizeChip, `입술 해상도: 양호 (${lipPx}px)`, "ok");
+        } else {
+          setChipState(camSizeChip, `입술 작음 (${lipPx}px · 더 가까이)`, "warn");
+        }
+
+        liveLastOverlay = { lms, vw, vh, poseOk };
+        drawCameraGuide(liveLastOverlay);
+      } catch (_err) {
+        drawCameraGuide(null);
+      }
+    }, 165);
+  }
+
+  function stopLiveCameraMonitor() {
+    if (liveMonitorTimer) {
+      clearInterval(liveMonitorTimer);
+      liveMonitorTimer = null;
+    }
+    resetLiveQualityChips();
   }
 
   startCameraBtn.addEventListener("click", async () => {
@@ -389,6 +567,7 @@
       startCameraBtn.textContent = "카메라 켜기";
       recordToggleBtn.disabled = true;
       cameraStatusText.textContent = "카메라가 종료되었습니다.";
+      drawCameraGuide(null);
       return;
     }
 
@@ -406,8 +585,9 @@
       cameraPreview.srcObject = stream;
       startCameraBtn.textContent = "카메라 끄기";
       recordToggleBtn.disabled = false;
-      cameraStatusText.textContent = "준비 완료 — '녹화 시작'을 눌러 무음 발화를 촬영하세요.";
-      drawCameraGuide();
+      cameraStatusText.textContent = "준비 완료 — 각도·조명 배지가 초록색일 때 '녹화 시작'을 눌러 주세요.";
+      drawCameraGuide(null);
+      startLiveCameraMonitor();
     } catch (err) {
       cameraFallback.hidden = false;
       cameraFallbackMsg.textContent =
@@ -417,6 +597,7 @@
   });
 
   function stopCameraStream() {
+    stopLiveCameraMonitor();
     if (state.mediaRecorder && state.mediaRecorder.state === "recording") {
       state.mediaRecorder.stop();
     }
@@ -466,11 +647,14 @@
     state.recordStartMs = Date.now();
     camRecIndicator.hidden = false;
     recordToggleBtn.textContent = "녹화 중지";
-    cameraStatusText.textContent = "녹화 중… 입모양을 또렷하게 발음한 뒤 중지하세요 (최대 15초).";
+    cameraStatusText.textContent = "영점 측정 중 (0.5초간 입을 살짝 다물어 주세요)…";
 
     state.recordTimerId = setInterval(() => {
       const elapsed = (Date.now() - state.recordStartMs) / 1000;
       camTimerText.textContent = `00:${String(Math.floor(elapsed)).padStart(2, "0")}.${Math.floor((elapsed % 1) * 10)}`;
+      if (elapsed >= 0.55 && elapsed < 0.75 && rec.state === "recording") {
+        cameraStatusText.textContent = "영점 보정 완료 — 지금 또렷하게 말씀하세요! (최대 15초)";
+      }
       if (elapsed >= 15.0 && rec.state === "recording") {
         rec.stop();
       }
@@ -556,6 +740,10 @@
                 viseme_segments: data.viseme_segments,
                 syllable_draft: seLocal.syllable_draft || "",
                 local_hypotheses: localHyps,
+                top_dtw_similarity: seLocal.top_dtw_similarity || seLocal.confidence || 0,
+                has_custom_candidates: Boolean(
+                  seLocal.has_custom_candidates || contextHintInput.value.includes(",") || /^후보\s*[:：]/.test(contextHintInput.value.trim()),
+                ),
                 contact_sheet_b64: data.contact_sheet_b64,
                 keyframe_images_b64: data.keyframe_images_b64,
               }),

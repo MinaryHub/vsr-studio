@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import math
+import subprocess
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -118,23 +120,41 @@ def _analyze_inner_mouth_pixels(
         return 0.0, 0.0
 
     hsv = cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2HSV)
+    lab = cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2LAB)
     inner_hsv = hsv[inner_mask > 0]
     ring_hsv = hsv[lip_ring_mask > 0]
+    ring_lab = lab[lip_ring_mask > 0]
     ref_v = float(np.median(ring_hsv[:, 2])) if len(ring_hsv) >= 10 else 135.0
     ref_s = float(np.median(ring_hsv[:, 1])) if len(ring_hsv) >= 10 else 95.0
+    ref_a = float(np.median(ring_lab[:, 1])) if len(ring_lab) >= 10 else 146.0
 
-    # Ivory/white teeth: brighter and noticeably less saturated than surrounding vermilion
-    teeth_v_thresh = max(128.0, min(195.0, ref_v * 0.96))
-    teeth_s_thresh = min(92.0, max(58.0, ref_s * 0.78))
-    teeth_mask = (inner_hsv[:, 2] >= teeth_v_thresh) & (inner_hsv[:, 1] <= teeth_s_thresh)
-    teeth_ratio = float(np.mean(teeth_mask))
+    # 1) Bright ivory/white teeth under direct frontal light
+    teeth_v_thresh = max(126.0, min(195.0, ref_v * 0.95))
+    teeth_s_thresh = min(94.0, max(58.0, ref_s * 0.78))
+    hsv_teeth_mask = (inner_hsv[:, 2] >= teeth_v_thresh) & (inner_hsv[:, 1] <= teeth_s_thresh)
+
+    # 2) Upper-incisor LAB low-redness contrast for indoor/shadowed webcams:
+    #    teeth are markedly less red (lower LAB a*) than lip vermilion & tongue, even when shadowed.
+    ys_in, xs_in = np.where(inner_mask > 0)
+    y_min_in = int(ys_in.min()) if len(ys_in) else 0
+    y_span_in = max(1, (int(ys_in.max()) - y_min_in)) if len(ys_in) else 1
+    upper_zone = (ys_in - y_min_in) <= int(round(y_span_in * 0.68))
+    inner_lab_a = lab[inner_mask > 0][:, 1]
+    lab_teeth_mask = (
+        upper_zone
+        & (inner_lab_a <= min(136.0, ref_a - 7.5))
+        & (inner_hsv[:, 2] >= max(86.0, ref_v * 0.64))
+        & (inner_hsv[:, 1] <= min(110.0, max(66.0, ref_s * 0.86)))
+    )
+
+    teeth_ratio = float(np.mean(hsv_teeth_mask | lab_teeth_mask))
 
     # Deep oral cavity shadow: substantially darker than vermilion skin
-    dark_v_thresh = max(38.0, min(88.0, ref_v * 0.48))
+    dark_v_thresh = max(38.0, min(90.0, ref_v * 0.50))
     dark_ratio = float(np.mean(inner_hsv[:, 2] <= dark_v_thresh))
 
-    teeth_score = _clamp01(teeth_ratio / 0.24)
-    cavity_score = _clamp01(dark_ratio / 0.38)
+    teeth_score = _clamp01(teeth_ratio / 0.22)
+    cavity_score = _clamp01(dark_ratio / 0.36)
     return round(teeth_score, 4), round(cavity_score, 4)
 
 
@@ -346,14 +366,33 @@ def ensure_model_downloaded(model_path: Path) -> Path:
     return model_path
 
 
+_MODEL_BUFFER_CACHE: dict[str, bytes] = {}
+_MODEL_CACHE_LOCK = threading.Lock()
+_SHARED_LANDMARKERS: dict[str, mp_vision.FaceLandmarker] = {}
+_LANDMARKER_RUN_LOCK = threading.Lock()
+_GLOBAL_VIDEO_TS_MS: int = 0
+
+
+def _get_pinned_model_buffer(model_path: Path) -> bytes:
+    """Load and permanently pin model bytes in memory so LiteRT C++ zero-copy flatbuffer pointers remain valid."""
+    key = str(model_path.resolve())
+    with _MODEL_CACHE_LOCK:
+        buf = _MODEL_BUFFER_CACHE.get(key)
+        if buf is None:
+            ensure_model_downloaded(model_path)
+            buf = model_path.read_bytes()
+            _MODEL_BUFFER_CACHE[key] = buf
+        return buf
+
+
 def create_face_landmarker(
     model_path: Path,
     running_mode: Any,
     min_confidence: float = 0.35,
 ) -> mp_vision.FaceLandmarker:
-    """Instantiate a fresh MediaPipe Tasks FaceLandmarker."""
-    ensure_model_downloaded(model_path)
-    base_options = mp_python.BaseOptions(model_asset_path=str(model_path))
+    """Instantiate a MediaPipe Tasks FaceLandmarker."""
+    pinned_buf = _get_pinned_model_buffer(model_path)
+    base_options = mp_python.BaseOptions(model_asset_buffer=pinned_buf)
     options = mp_vision.FaceLandmarkerOptions(
         base_options=base_options,
         running_mode=running_mode,
@@ -366,8 +405,20 @@ def create_face_landmarker(
     return mp_vision.FaceLandmarker.create_from_options(options)
 
 
+def _get_shared_video_landmarker(model_path: Path, min_confidence: float = 0.35) -> mp_vision.FaceLandmarker:
+    """Return a persistent VIDEO-mode FaceLandmarker to avoid Windows LiteRT handle churn across requests."""
+    key = f"{model_path.resolve()}::{min_confidence:.2f}"
+    inst = _SHARED_LANDMARKERS.get(key)
+    if inst is None:
+        inst = create_face_landmarker(model_path, mp_vision.RunningMode.VIDEO, min_confidence=min_confidence)
+        _SHARED_LANDMARKERS[key] = inst
+    return inst
+
+
 def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]:
     """Track frame-by-frame 3D pose-compensated lip landmarks, blendshapes, and Mouth ROIs."""
+    global _GLOBAL_VIDEO_TS_MS
+
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"영상을 열 수 없습니다: {video_path}")
@@ -381,10 +432,14 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
     clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
     frames_out: list[dict[str, Any]] = []
     roi_buffers: dict[int, np.ndarray] = {}
-    last_ts_ms = -1
     frame_idx = 0
 
-    with create_face_landmarker(model_path, mp_vision.RunningMode.VIDEO, min_confidence=0.35) as landmarker:
+    with _LANDMARKER_RUN_LOCK:
+        landmarker = _get_shared_video_landmarker(model_path, min_confidence=0.35)
+        # Advance global monotonic clock by 10s before each new clip so temporal tracking resets cleanly
+        base_ts_ms = _GLOBAL_VIDEO_TS_MS + 10_000
+        last_ts_ms = base_ts_ms - 1
+
         while True:
             ret, frame_bgr = cap.read()
             if not ret:
@@ -393,13 +448,14 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
             h, w = frame_bgr.shape[:2]
             width, height = w, h
             ts_sec = frame_idx / fps
-            ts_ms = max(last_ts_ms + 1, int(round(ts_sec * 1000.0)))
+            ts_ms = max(last_ts_ms + 1, base_ts_ms + int(round(ts_sec * 1000.0)))
             last_ts_ms = ts_ms
 
             norm_bgr = _normalize_illumination_bgr(frame_bgr, clahe)
             rgb = np.ascontiguousarray(cv2.cvtColor(norm_bgr, cv2.COLOR_BGR2RGB))
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             result = landmarker.detect_for_video(mp_img, ts_ms)
+            _GLOBAL_VIDEO_TS_MS = last_ts_ms
 
             if not result.face_landmarks:
                 frames_out.append({
@@ -527,19 +583,44 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
         for f, sm_mar in zip(detected_frames, det_mars_smoothed):
             f["mar"] = round(sm_mar, 4)
 
-        # Estimate neutral width & protrusion from frontal-pose frames first
-        frontal = [f for f in detected_frames if abs(f["head_yaw"]) < 0.22]
-        ref_pool = frontal if len(frontal) >= 6 else detected_frames
-
-        widths = np.array([f["lip_width_norm"] for f in ref_pool], dtype=np.float32)
-        prots = np.array([f["protrusion_raw"] for f in ref_pool], dtype=np.float32)
+        # Per-speaker rest-state zero-point calibration:
+        # Use low-aperture closed/near-closed frames (MAR <= p25) near the clip's typical head yaw
+        # so active vowel rounding never skews neutral lip width, and off-angle pucker bias is subtracted.
         mars = np.array([f["mar"] for f in detected_frames], dtype=np.float32)
-
-        median_w = float(np.median(widths))
-        p30_prot = float(np.percentile(prots, 30))
+        all_yaws = np.array([abs(f["head_yaw"]) for f in detected_frames], dtype=np.float32)
         p10_mar = float(np.percentile(mars, 10))
+        p25_mar = float(np.percentile(mars, 25))
         p95_mar = float(np.percentile(mars, 95))
         mar_span = max(p95_mar - p10_mar, 0.08)
+        median_yaw = float(np.median(all_yaws))
+
+        rest_thresh = max(p25_mar, p10_mar + 0.022)
+        rest_candidates = [
+            f for f in detected_frames
+            if f["mar"] <= rest_thresh and abs(abs(f["head_yaw"]) - median_yaw) <= 0.18
+        ]
+        if len(rest_candidates) < 4:
+            rest_candidates = [f for f in detected_frames if f["mar"] <= rest_thresh]
+        if len(rest_candidates) < 3:
+            frontal = [f for f in detected_frames if abs(f["head_yaw"]) < 0.22]
+            rest_candidates = frontal if len(frontal) >= 4 else detected_frames
+
+        rest_widths = np.array([f["lip_width_norm"] for f in rest_candidates], dtype=np.float32)
+        rest_prots = np.array([f["protrusion_raw"] for f in rest_candidates], dtype=np.float32)
+        rest_pucks = np.array(
+            [
+                max(
+                    f["blendshapes"].get("mouthPucker", 0.0),
+                    f["blendshapes"].get("mouthFunnel", 0.0) * 0.92,
+                )
+                for f in rest_candidates
+            ],
+            dtype=np.float32,
+        )
+
+        median_w = float(np.median(rest_widths))
+        p30_prot = float(np.percentile(rest_prots, 40))
+        rest_puck_bias = float(np.percentile(rest_pucks, 65))
 
         for f in frames_out:
             if not f["detected"]:
@@ -549,30 +630,62 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
             w_norm = f["lip_width_norm"]
             yaw_abs = abs(f["head_yaw"])
             # Down-weight 2D/3D foreshortening cues during large sideways head turns
-            pose_rel = 1.0 - _clamp01((yaw_abs - 0.16) / 0.36) * 0.78
+            pose_rel = 1.0 - _clamp01((yaw_abs - 0.16) / 0.34) * 0.80
 
             w_delta = (w_norm - median_w) / max(median_w, 0.25)
+            # Wide jaw drop (/a/) naturally pulls corners slightly inward (~3-6%); subtract before scoring rounding
+            jaw_pull = min(0.058, max(0.0, mar - 0.13) * 0.16)
+            net_contract = max(0.0, (-w_delta) - jaw_pull)
+
             prot_delta = f["protrusion_raw"] - p30_prot
             protrusion_score = _clamp01((prot_delta / 0.032) * pose_rel)
 
-            pucker_bs = max(bs.get("mouthPucker", 0.0), bs.get("mouthFunnel", 0.0) * 0.92)
+            raw_pucker_bs = max(bs.get("mouthPucker", 0.0), bs.get("mouthFunnel", 0.0) * 0.92)
+            # Subtract speaker/angle resting pucker bias; under off-axis yaw (>0.18), require geometric contraction
+            pucker_bs = max(0.0, raw_pucker_bs - rest_puck_bias * 0.72)
+            if yaw_abs > 0.18:
+                geom_gate = _clamp01((net_contract + 0.018) / 0.085)
+                bs_trust = max(0.26, 1.0 - ((yaw_abs - 0.15) / 0.34) * 0.72) * (0.38 + 0.62 * geom_gate)
+                pucker_bs *= bs_trust
+            if mar > 0.24 and net_contract < 0.072:
+                # Wide open mouth without strong corner contraction is OPEN_VOWEL (/a, eo/), not ROUND_VOWEL
+                pucker_bs *= 0.32
+
             spread_bs = (
                 (bs.get("mouthStretchLeft", 0.0) + bs.get("mouthStretchRight", 0.0)) * 0.5
                 + (bs.get("mouthSmileLeft", 0.0) + bs.get("mouthSmileRight", 0.0)) * 0.35
             )
-            width_contract = _clamp01(-w_delta / 0.175) * pose_rel
-            width_expand = _clamp01(w_delta / 0.155) * pose_rel
+            width_contract = _clamp01(net_contract / 0.148) * pose_rel
+            width_expand = _clamp01(w_delta / 0.145) * pose_rel
 
-            # Fuse blendshape rounding + width contraction + 3D forward protrusion
+            # Fuse blendshape rounding + net width contraction + 3D forward protrusion
             pucker_score = _clamp01(
-                pucker_bs * 0.56 * pose_rel + width_contract * 0.48 + protrusion_score * 0.26
+                pucker_bs * 0.56 + width_contract * 0.54 + protrusion_score * 0.26
             )
-            # If mouth is completely sealed with zero oral cavity during head rotation, suppress phantom rounding
-            if mar < 0.045 and f["cavity_score"] < 0.02 and yaw_abs > 0.20:
-                pucker_score *= 0.25
+            # Sealed mouth with no oral cavity cannot be an active rounded vowel
+            if mar < 0.040 and f["cavity_score"] < 0.025:
+                pucker_score *= 0.22
+
+            # Natural-speech unrounded front-vowel slit cue (/i, e/):
+            # Real speakers rarely grin widely; an open horizontal slit whose width stays >= rest width
+            # with low rounding and visible teeth/cavity indicates SPREAD_VOWEL.
+            slit_spread = 0.0
+            if (
+                0.052 <= mar <= 0.235
+                and mar > p10_mar + 0.032
+                and net_contract < 0.028
+                and pucker_score < 0.25
+                and (f["teeth_score"] >= 0.040 or f["cavity_score"] >= 0.055)
+            ):
+                uncontracted_fit = _clamp01((w_delta + 0.030) / 0.068)
+                aspect_fit = _clamp01((0.23 - mar) / 0.14)
+                slit_spread = uncontracted_fit * (0.30 + 0.24 * aspect_fit + 0.30 * f["teeth_score"])
 
             spread_score = _clamp01(
-                spread_bs * 0.58 + width_expand * 0.62 + f["teeth_score"] * 0.18
+                max(
+                    spread_bs * 0.58 + width_expand * 0.62 + f["teeth_score"] * 0.18,
+                    slit_spread + f["teeth_score"] * 0.14,
+                )
             )
 
             press = (bs.get("mouthPressLeft", 0.0) + bs.get("mouthPressRight", 0.0)) * 0.5
@@ -725,3 +838,99 @@ def encode_roi_thumbnail(roi_buffers: dict[int, np.ndarray], frame_idx: int) -> 
         nearest = min(roi_buffers.keys(), key=lambda k: abs(k - frame_idx))
         return _encode_jpeg_b64(roi_buffers[nearest], quality=84)
     return _encode_jpeg_b64(roi_buffers[frame_idx], quality=84)
+
+
+def build_mouth_roi_video(
+    frames: list[dict[str, Any]],
+    roi_buffers: dict[int, np.ndarray],
+    output_path: Path,
+    fps: float = 24.0,
+) -> Path | None:
+    """Encode a VAD-trimmed, stabilized 288x204 24-FPS Mouth-ROI silent MP4 for high-detail VLM lip-reading.
+
+    Focuses 100% of visual tokens on lip vermilion, teeth, oral cavity, and brief consonant closures
+    while preserving original timeline timestamps in a small top-left HUD pill.
+    """
+    if not frames or not roi_buffers:
+        return None
+
+    active_idxs = [i for i, f in enumerate(frames) if f.get("detected") and f.get("viseme", "SIL") != "SIL"]
+    if active_idxs:
+        pad = max(6, int(round(0.32 * fps)))
+        start_i = max(0, active_idxs[0] - pad)
+        end_i = min(len(frames) - 1, active_idxs[-1] + pad)
+        selected = frames[start_i : end_i + 1]
+    else:
+        selected = [f for f in frames if f.get("detected")]
+
+    if len(selected) < 4:
+        return None
+
+    out_w, out_h = 288, 204
+    target_fps = max(12, min(24, int(round(fps))))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{out_w}x{out_h}",
+        "-r",
+        str(target_fps),
+        "-i",
+        "-",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "19",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except OSError:
+        return None
+
+    last_roi = next(iter(roi_buffers.values()))
+    try:
+        assert proc.stdin is not None
+        for f in selected:
+            fi = int(f.get("frame_idx", -1))
+            roi = roi_buffers.get(fi, last_roi)
+            last_roi = roi
+            canvas = cv2.resize(roi, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+            ts_label = f"{float(f.get('t', 0.0)):.2f}s"
+            cv2.rectangle(canvas, (4, 4), (62, 22), (16, 20, 24), -1)
+            cv2.putText(
+                canvas,
+                ts_label,
+                (8, 17),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                (240, 244, 248),
+                1,
+                cv2.LINE_AA,
+            )
+            proc.stdin.write(canvas.tobytes())
+        proc.stdin.close()
+        proc.wait(timeout=15)
+    except Exception:
+        proc.kill()
+        return None
+
+    if proc.returncode == 0 and output_path.exists() and output_path.stat().st_size > 512:
+        return output_path
+    return None

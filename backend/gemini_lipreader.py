@@ -187,23 +187,28 @@ def _build_prompt(
     hint_lang_desc = language_hint if language_hint != "auto" else "자동 감지(지정 안 됨)"
     ctx_desc = context_hint.strip() if context_hint.strip() else "없음"
 
-    local_hyp_str = "없음"
+    local_hyp_str = "(제공 안 함 — 고정 사전에 없는 자유 발화 가능성을 열어두고 시각 조음 단서로 직접 추론할 것)"
     syllable_draft = ""
     if local_est:
         se = local_est.get("speech_estimation", {})
         syllable_draft = se.get("syllable_draft", "")
-        hyps = [f"1) {se.get('primary_text', '')} (신뢰도 {se.get('confidence', 0):.2f})"]
-        for idx, alt in enumerate(se.get("alternatives") or [], start=2):
-            hyps.append(f"{idx}) {alt.get('text', '')} (신뢰도 {alt.get('confidence', 0):.2f})")
-        local_hyp_str = " / ".join(hyps)
+        top_dtw = float(se.get("top_dtw_similarity") or 0.0)
+        has_custom = bool(se.get("has_custom_candidates"))
+        # Anti-anchoring guard: only expose local dictionary hypotheses when kinematic DTW fit is strong
+        # or the user explicitly supplied candidate phrases; otherwise avoid biasing VLM toward canned phrases.
+        if has_custom or top_dtw >= 0.72:
+            hyps = [f"1) {se.get('primary_text', '')} (DTW {top_dtw:.2f})"]
+            for idx, alt in enumerate((se.get("alternatives") or [])[:3], start=2):
+                hyps.append(f"{idx}) {alt.get('text', '')} (신뢰도 {alt.get('confidence', 0):.2f})")
+            local_hyp_str = " / ".join(hyps)
 
     return f"""당신은 세계 최고 수준의 시각 음성인식(Visual Speech Recognition, 독화술·입모양 판독) 및 조음 음성학 전문가입니다.
-제공된 영상은 오디오 트랙이 물리적으로 완전히 제거된 무음 영상이며, 함께 첨부된 콘택트 시트는 개구 극대점(모음 핵)·양순 폐쇄 극소점(ㅁ/ㅂ/ㅍ)·원순(오/우)·순치(f/v) 극점을 보존해 시간순 정렬한 고해상도 입술(Mouth ROI) 이미지입니다.
+제공된 영상은 오디오 트랙이 물리적으로 완전히 제거되고 발화 구간만 정밀 정렬·확대된 24 FPS 입술(Mouth ROI) 무음 영상이며, 함께 첨부된 콘택트 시트는 개구 극대점(모음 핵)·양순 폐쇄 극소점(ㅁ/ㅂ/ㅍ)·원순(오/우)·순치(f/v) 극점을 시간순으로 정렬한 고해상도 입술 이미지입니다.
 
 [2단계 조음 판독 절차 (Chain-of-Phonetics)]
 1단계: 먼저 `observed_syllable_count`와 `visual_phoneme_trace`에 영상 속 실제 입술 움직임(양순 폐쇄 횟수·시점, 원순 돌출 시점, 치아 노출 평순 시점, 개구 모음 횟수)을 시간순으로 정확히 기록하세요.
-2단계: 1단계의 양순 폐쇄(ㅁ/ㅂ/ㅍ) 위치 및 음절 수와 모순되지 않는 가장 자연스러운 발화 문장을 `primary_text`로 추론하고, 동형입모양(homophene) 대안 후보 3개를 `alternatives`에 제시하세요.
-- 로컬 Soft-DTW 상위 후보가 실제 입모양 프레임과 일치하면 채택·보정하고, 영상이 사전 외 자유 문장이라면 로컬 후보에 얽매이지 말고 실제 입모양과 문맥에 맞는 자유 문장을 추론하세요.
+2단계: 1단계의 양순 폐쇄(ㅁ/ㅂ/ㅍ) 위치 및 음절 수와 모순되지 않는 가장 자연스러운 발화 문장을 `primary_text`로 추론하고, 동형입모양(homophene) 대안 후보 최대 5개를 `alternatives`에 다양하게 제시하세요.
+- 참고 가설이 제공된 경우 실제 입모양 프레임과 일치할 때만 채택하고, 자유 발화이거나 불일치하면 절대 참고 가설에 얽매이지 말고 실제 입모양·구강 단서와 문맥에 맞는 문장을 직접 복원하세요.
 - 모든 설명, 근거, 번역, 주의사항은 반드시 한국어로 작성하세요.
 
 [3D 포즈 보정 입술 동역학 & 구강 픽셀 계측치]
@@ -232,14 +237,15 @@ def _build_prompt(
 def _invoke_model(
     client: genai.Client,
     model_name: str,
-    silent_mp4_path: Path,
+    video_path: Path,
     contact_sheet_b64: str,
     prompt_text: str,
     use_processing_opts: bool = True,
+    use_high_thinking: bool = True,
 ) -> dict[str, Any]:
-    size_bytes = silent_mp4_path.stat().st_size
+    size_bytes = video_path.stat().st_size
     if size_bytes <= 14 * 1024 * 1024:
-        b64_video = base64.b64encode(silent_mp4_path.read_bytes()).decode("ascii")
+        b64_video = base64.b64encode(video_path.read_bytes()).decode("ascii")
         video_block: dict[str, Any] = {
             "type": "video",
             "data": b64_video,
@@ -247,7 +253,7 @@ def _invoke_model(
             "resolution": "high",
         }
     else:
-        uploaded = client.files.upload(file=str(silent_mp4_path))
+        uploaded = client.files.upload(file=str(video_path))
         video_block = {
             "type": "video",
             "uri": uploaded.uri,
@@ -258,7 +264,7 @@ def _invoke_model(
     if use_processing_opts:
         video_block["processing"] = {
             "type": "static",
-            "fps": 15,
+            "fps": 24,
             "content_layers": ["frames"],
         }
 
@@ -268,19 +274,24 @@ def _invoke_model(
             "type": "image",
             "data": contact_sheet_b64,
             "mime_type": "image/jpeg",
+            "resolution": "high",
         })
     inputs.append({"type": "text", "text": prompt_text})
 
-    interaction = client.interactions.create(
-        model=model_name,
-        input=inputs,
-        response_format={
+    create_kwargs: dict[str, Any] = {
+        "model": model_name,
+        "input": inputs,
+        "response_format": {
             "type": "text",
             "mime_type": "application/json",
             "schema": LIP_READ_SCHEMA,
         },
-        store=False,
-    )
+        "store": False,
+    }
+    if use_high_thinking:
+        create_kwargs["generation_config"] = {"thinking_level": "high"}
+
+    interaction = client.interactions.create(**create_kwargs)
     raw = (interaction.output_text or "").strip()
     if not raw:
         raise RuntimeError(f"{model_name} 응답이 비어 있습니다.")
@@ -299,11 +310,22 @@ def analyze_with_gemini(
     language_hint: str = "auto",
     context_hint: str = "",
     local_est: dict[str, Any] | None = None,
+    mouth_roi_mp4_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Run silent visual speech recognition using Gemini 4 Interactions API."""
+    """Run silent visual speech recognition using Gemini 4 Interactions API.
+
+    Prioritizes the VAD-trimmed 288x204 24-FPS stabilized Mouth-ROI video so 100% of
+    visual tokens focus on lip articulation without background/pillarbox waste.
+    """
     model_order = [preferred_model] if preferred_model in SUPPORTED_MODELS else ["gemini-4-neon"]
     if "gemini-helium" not in model_order:
         model_order.append("gemini-helium")
+
+    target_video = (
+        mouth_roi_mp4_path
+        if (mouth_roi_mp4_path is not None and mouth_roi_mp4_path.exists() and mouth_roi_mp4_path.stat().st_size > 512)
+        else silent_mp4_path
+    )
 
     prompt = _build_prompt(
         kinematics_summary=kinematics_summary,
@@ -318,21 +340,28 @@ def analyze_with_gemini(
 
     last_error: Exception | None = None
     for model_name in model_order:
-        for use_proc in (True, False):
+        for use_proc, use_think in ((True, True), (False, True), (False, False)):
             try:
                 parsed = _invoke_model(
                     client=client,
                     model_name=model_name,
-                    silent_mp4_path=silent_mp4_path,
+                    video_path=target_video,
                     contact_sheet_b64=contact_sheet_b64,
                     prompt_text=prompt,
                     use_processing_opts=use_proc,
+                    use_high_thinking=use_think,
                 )
                 return {"model_used": model_name, "result": parsed}
             except Exception as exc:
                 last_error = exc
-                err_str = str(exc)
-                if use_proc and ("processing" in err_str.lower() or "invalid" in err_str.lower() or "400" in err_str):
+                err_str = str(exc).lower()
+                if (use_proc or use_think) and (
+                    "processing" in err_str
+                    or "thinking" in err_str
+                    or "generation_config" in err_str
+                    or "invalid" in err_str
+                    or "400" in err_str
+                ):
                     continue
                 break
 
@@ -441,7 +470,7 @@ def merge_gemini_result(local_est: dict[str, Any], gemini_payload: dict[str, Any
                 "roman": "",
                 "confidence": round(max(0.15, min(0.92, r["final_conf"])), 2),
             }
-            for r in raw_pool[1:4]
+            for r in raw_pool[1:5]
         ]
     else:
         primary_out = local_est["speech_estimation"]["primary_text"]

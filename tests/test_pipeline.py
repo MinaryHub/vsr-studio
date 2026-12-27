@@ -17,8 +17,9 @@ from backend.g2v_lexicon import (
     compile_japanese_g2v,
     compile_korean_g2v,
     parse_custom_candidates,
+    score_domain_hint_bonus,
 )
-from backend.lip_tracker import extract_lip_kinematics
+from backend.lip_tracker import build_mouth_roi_video, extract_lip_kinematics
 from backend.main import MODEL_PATH, SAMPLES_DIR, app
 from backend.video_io import count_audio_streams, normalize_to_silent_mp4
 
@@ -49,10 +50,18 @@ def test_korean_phonological_g2v_and_multilingual_compilers() -> None:
     assert ja_greet["syllables"] >= 8
     assert ja_greet["bilabial_count"] >= 1
 
-    # Custom candidate parser
+    # Custom candidate parser (explicit multi-item list, single target utterance, and pure domain topic)
+    assert len(COMPILED_LEXICON) >= 165
     cands = parse_custom_candidates("후보: 아이스 아메리카노 주세요, 따뜻한 라떼 주세요")
     assert len(cands) == 2
     assert all(c["is_custom"] is True and c["lang"] == "ko" for c in cands)
+
+    single_cand = parse_custom_candidates("오늘 저녁 메뉴 추천해 주세요", default_lang="ko")
+    assert len(single_cand) == 1 and single_cand[0]["is_custom"] is True
+
+    topic_only = parse_custom_candidates("카페 주문", default_lang="ko")
+    assert topic_only == []
+    assert score_domain_hint_bonus("아이스 아메리카노 주세요", "카페 주문") > 0.0
 
 
 def test_audio_stripping_removes_audio_stream(tmp_path: Path) -> None:
@@ -115,6 +124,17 @@ def test_mediapipe_kinematics_on_samples() -> None:
         sample_frame = next(f for f in kin["frames"] if f["detected"])
         assert len(sample_frame["outer_lips"]) == 20
         assert len(sample_frame["inner_lips"]) == 20
+
+
+def test_mouth_roi_video_builder(tmp_path: Path) -> None:
+    """Verify build_mouth_roi_video generates a 288x204 silent 24-FPS Mouth-ROI MP4 for VLM inference."""
+    clip = SAMPLES_DIR / "sample_ko_greeting.mp4"
+    kin = extract_lip_kinematics(clip, MODEL_PATH)
+    out_mp4 = tmp_path / "mouth_roi.mp4"
+    built = build_mouth_roi_video(kin["frames"], kin["roi_buffers"], out_mp4, fps=24.0)
+    assert built is not None and built.exists()
+    assert built.stat().st_size > 2000
+    assert count_audio_streams(built) == 0
 
 
 def test_api_status_and_analyze_endpoints() -> None:

@@ -189,9 +189,12 @@ function buildPrompt(payload) {
   const langHint = payload.language_hint && payload.language_hint !== "auto" ? payload.language_hint : "자동 감지(지정 안 됨)";
   const ctxHint = (payload.context_hint || "").trim() || "없음";
   const syllableDraft = (payload.syllable_draft || "").trim() || "(없음)";
-  const localHyps = Array.isArray(payload.local_hypotheses) && payload.local_hypotheses.length
-    ? payload.local_hypotheses.join(" / ")
-    : "없음";
+  const topDtw = Number(payload.top_dtw_similarity || 0);
+  const hasCustom = Boolean(payload.has_custom_candidates);
+  const localHyps =
+    (hasCustom || topDtw >= 0.72) && Array.isArray(payload.local_hypotheses) && payload.local_hypotheses.length
+      ? payload.local_hypotheses.join(" / ")
+      : "(제공 안 함 — 고정 사전에 없는 자유 발화 가능성을 열어두고 시각 조음 단서로 직접 추론할 것)";
 
   return `당신은 세계 최고 수준의 시각 음성인식(Visual Speech Recognition, 독화술·입모양 판독) 및 조음 음성학 전문가입니다.
 제공된 이미지는 개구 극대점(모음 핵)·양순 폐쇄 극소점(ㅁ/ㅂ/ㅍ)·원순(오/우)·순치(f/v) 극점을 보존해 시간순 정렬한 고해상도 입술(Mouth ROI) 콘택트 시트와 주요 키프레임입니다.
@@ -258,6 +261,9 @@ export async function analyzeWithGeminiPayload(apiKey, payload) {
       const interaction = await ai.interactions.create({
         model: modelName,
         input: inputs,
+        generation_config: {
+          thinking_level: "high",
+        },
         response_format: {
           type: "text",
           mime_type: "application/json",

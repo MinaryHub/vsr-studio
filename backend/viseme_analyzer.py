@@ -15,6 +15,7 @@ from backend.g2v_lexicon import (
     discrete_nw_similarity,
     parse_custom_candidates,
     reconstruct_syllable_draft,
+    score_domain_hint_bonus,
     soft_posterior_dtw_similarity,
 )
 from backend.lip_tracker import encode_roi_thumbnail
@@ -166,8 +167,28 @@ def _decode_viterbi_and_posteriors(frames: list[dict[str, Any]]) -> tuple[list[s
     spread_ref = max(0.40, float(np.percentile(spreads, 90)))
 
     open_thresh = max(0.135, p15 + 0.48 * mar_span)
-    spread_min_mar = max(0.050, p15 + 0.13 * mar_span)
-    sil_mar = min(0.052, p15 + 0.08 * mar_span)
+    spread_min_mar = max(0.048, p15 + 0.12 * mar_span)
+    sil_mar = min(0.054, p15 + 0.09 * mar_span)
+
+    # Visual Voice Activity Detection (VAD): find definite vocalic opening anchors so pre/post-speech
+    # idle periods (e.g. waiting with closed lips before/after speaking) are cleanly trimmed to SIL.
+    fps_vad = 24.0
+    if n >= 2 and frames[1]["t"] > frames[0]["t"]:
+        fps_vad = 1.0 / (frames[1]["t"] - frames[0]["t"])
+    vad_pad_frames = max(5, int(round(0.32 * fps_vad)))
+    vocalic_thresh = max(0.072, p15 + 0.22 * mar_span)
+    vocalic_idxs = [
+        idx
+        for idx, f in enumerate(frames)
+        if f["detected"]
+        and (
+            float(f["mar"]) >= vocalic_thresh
+            or float(f.get("cavity_score", 0.0)) >= 0.10
+            or (float(f.get("teeth_score", 0.0)) >= 0.14 and float(f["mar"]) >= sil_mar + 0.015)
+        )
+    ]
+    vad_first = max(0, vocalic_idxs[0] - vad_pad_frames) if vocalic_idxs else n
+    vad_last = min(n - 1, vocalic_idxs[-1] + vad_pad_frames) if vocalic_idxs else -1
 
     emissions = np.full((n, num_states), -4.0, dtype=np.float32)
     active_posteriors = np.zeros((n, len(ACTIVE_VISEMES)), dtype=np.float32)
@@ -189,6 +210,11 @@ def _decode_viterbi_and_posteriors(frames: list[dict[str, Any]]) -> tuple[list[s
         jaw = float(f.get("jaw_open", 0.0))
         vel = float(f.get("velocity", 0.0))
 
+        outside_vad = (i < vad_first) or (i > vad_last)
+        if outside_vad and mar <= sil_mar + 0.020 and cavity < 0.05:
+            emissions[i, 0] = 3.6
+            continue
+
         prev_mar = float(frames[i - 1]["mar"]) if i > 0 and frames[i - 1]["detected"] else mar
         next_mar = float(frames[i + 1]["mar"]) if i + 1 < n and frames[i + 1]["detected"] else mar
         left_max = max(
@@ -205,18 +231,18 @@ def _decode_viterbi_and_posteriors(frames: list[dict[str, Any]]) -> tuple[list[s
         flanked_any = left_open or right_open
         local_valley = (mar <= prev_mar + 0.004) and (mar <= next_mar + 0.004) and flanked_both
 
-        # 0: SIL (pre/post-utterance rest and long pauses)
+        # 0: SIL (pre/post-utterance rest and long inter-phrase pauses — sealed mouth cannot be a vowel)
         s_sil = 0.0
-        if mar <= sil_mar + 0.008 and pucker < 0.28 and not flanked_both and bilabial < 0.56:
-            s_sil = 2.85 + max(0.0, sil_mar - mar) * 10.0
-        elif mar <= sil_mar and vel < 0.08 and not flanked_any and bilabial < 0.56:
-            s_sil = 2.4
+        if mar <= sil_mar + 0.008 and cavity < 0.035 and not flanked_both and bilabial < 0.58:
+            s_sil = 2.95 + max(0.0, sil_mar - mar) * 10.0
+        elif mar <= sil_mar and vel < 0.08 and not flanked_any and bilabial < 0.58:
+            s_sil = 2.5
         else:
             s_sil = -1.3 - mar * 6.0 - vel * 2.4
 
         # 1: BILABIAL (/p, b, m/ — intervocalic lip seal or strongly compressed onset/coda)
         s_bi = -1.6
-        if mar < 0.048 and ((flanked_both and bilabial >= 0.38 and spread < 0.09) or bilabial >= 0.58):
+        if mar < 0.048 and ((flanked_both and bilabial >= 0.38 and spread < 0.09) or (flanked_any and bilabial >= 0.58)):
             s_bi = 1.35 + bilabial * 2.65 + (0.55 if local_valley else 0.0) - cavity * 2.2 - teeth * 1.6 - spread * 2.0
         elif mar < 0.072 and local_valley and bilabial >= 0.40 and cavity < 0.08 and spread < 0.09:
             s_bi = 1.15 + bilabial * 2.0
@@ -227,7 +253,6 @@ def _decode_viterbi_and_posteriors(frames: list[dict[str, Any]]) -> tuple[list[s
             s_ld = -0.5 + labiodental * 3.8 + teeth * 0.85
 
         # 3: ROUND_VOWEL (/o, u, w/ — lip rounding + horizontal contraction + oral aperture)
-        # Note: horizontal width contraction inflates MAR=vert/horiz; high pucker dominates OPEN_VOWEL
         round_drive = pucker * 0.82 + prot * 0.26
         s_rd = (
             -0.85
@@ -237,8 +262,8 @@ def _decode_viterbi_and_posteriors(frames: list[dict[str, Any]]) -> tuple[list[s
             + (0.55 if pucker >= 0.45 else 0.0)
             - spread * 1.45
         )
-        if mar < 0.042 and cavity < 0.02:
-            s_rd -= 1.4
+        if mar < 0.042 and cavity < 0.025:
+            s_rd -= 2.3
 
         # 4: OPEN_VOWEL (/a, eo, ae/ — wide unrounded, unspread vertical opening + dark oral cavity)
         open_ratio = mar / max(open_thresh, 0.13)
@@ -250,20 +275,22 @@ def _decode_viterbi_and_posteriors(frames: list[dict[str, Any]]) -> tuple[list[s
             - pucker * 2.65
             - spread * 1.85
         )
+        if mar < 0.042 and cavity < 0.025:
+            s_op -= 2.0
 
-        # 5: SPREAD_VOWEL (/i, e/ — retracted lip corners + upper teeth exposure + moderate slit)
+        # 5: SPREAD_VOWEL (/i, e/ — retracted/uncontracted lip corners + upper teeth exposure + moderate slit)
         in_sp_mar = 1.0 if (spread_min_mar * 0.80 <= mar <= max(0.25, p85 * 0.92)) else 0.40
-        s_sp = -0.80 + (spread * 2.15 + spread_rel * 1.25 + teeth * 0.90) * in_sp_mar - pucker * 1.85
+        s_sp = -0.68 + (spread * 2.45 + spread_rel * 1.35 + teeth * 0.95) * in_sp_mar - pucker * 1.85
         if mar < 0.040:
-            s_sp -= 1.2
+            s_sp -= 1.8
 
         # 6: CLOSE_UNROUNDED (/eu/ — narrow unrounded horizontal slit, including medial Korean '스/즈/츠')
         s_cu = -1.35
-        if 0.036 <= mar <= 0.125 and pucker < 0.22 and spread < 0.36:
-            unrounded_flat = 1.0 - abs(spread - 0.18) * 1.5
-            s_cu = 0.80 + max(0.0, unrounded_flat) * 1.25 + teeth * 0.30 - cavity * 0.45
-        elif 0.006 <= mar < 0.036 and flanked_both and pucker < 0.18 and 0.07 <= spread <= 0.30:
-            s_cu = 1.75 + spread * 2.2
+        if 0.036 <= mar <= 0.096 and pucker < 0.22 and spread < 0.28:
+            unrounded_flat = 1.0 - abs(spread - 0.14) * 1.8
+            s_cu = 0.72 + max(0.0, unrounded_flat) * 1.15 + teeth * 0.25 - cavity * 0.50
+        elif 0.006 <= mar < 0.036 and flanked_both and pucker < 0.18 and 0.07 <= spread <= 0.28:
+            s_cu = 1.65 + spread * 2.0
 
         # 7: PALATAL_ROUND (/sh, ch, j/ — narrow teeth-approximated trumpet aperture, distinct from open /o, u/)
         s_pr = -1.55
@@ -654,8 +681,12 @@ def analyze_visemes_and_estimate(
                 entry=entry,
             )
             combined_dtw = 0.52 * soft_sim + 0.26 * nw_sim + 0.22 * anc_sim
-            if entry.get("is_custom"):
-                combined_dtw = min(0.99, combined_dtw + 0.08)
+            c_weight = float(entry.get("custom_weight", 1.0)) if entry.get("is_custom") else 0.0
+            domain_bonus = 0.0 if entry.get("is_custom") else score_domain_hint_bonus(entry["text"], context_hint)
+            if c_weight > 0.0:
+                combined_dtw = min(0.99, combined_dtw + 0.08 * c_weight)
+            elif domain_bonus > 0.0:
+                combined_dtw = min(0.99, combined_dtw + domain_bonus)
 
             lex_matches.append({
                 "lang": entry["lang"],
@@ -663,6 +694,7 @@ def analyze_visemes_and_estimate(
                 "translation_ko": entry["translation_ko"],
                 "roman": entry["roman"],
                 "is_custom": entry.get("is_custom", False),
+                "custom_weight": c_weight,
                 "seq_len": len(entry["seq"]),
                 "dtw_similarity": round(combined_dtw, 4),
                 "soft_dtw": round(soft_sim, 4),
@@ -694,7 +726,7 @@ def analyze_visemes_and_estimate(
     if obs_seq and lex_matches:
         def candidate_score(item: dict[str, Any]) -> float:
             lang_w = probs.get(item["lang"], 0.1)
-            custom_bonus = 0.12 if item["is_custom"] else 0.0
+            custom_bonus = 0.12 * float(item.get("custom_weight", 1.0)) if item["is_custom"] else 0.0
             return item["dtw_similarity"] * 0.76 + lang_w * 0.36 + custom_bonus
 
         ranked_phrases = sorted(lex_matches, key=candidate_score, reverse=True)
@@ -711,10 +743,11 @@ def analyze_visemes_and_estimate(
                 "language_name_ko": LANG_META.get(item["lang"], LANG_META["ko"])["name_ko"],
                 "translation_ko": item["translation_ko"],
                 "roman": item["roman"],
+                "is_custom": item["is_custom"],
                 "confidence": round(min(0.93, max(0.24, raw_sc)), 2),
                 "dtw_similarity": item["dtw_similarity"],
             })
-            if len(unique_candidates) >= 4:
+            if len(unique_candidates) >= 5:
                 break
 
         best = unique_candidates[0]
@@ -752,7 +785,7 @@ def analyze_visemes_and_estimate(
                 "사전 외 자유 문장 판독은 우측 상단 'AI 엔진 설정'에서 Gemini 4 VLM 키를 연결하거나 힌트 칸에 후보 문장(쉼표 구분)을 입력하면 정확도가 더욱 높아집니다."
             )
             aligned = _align_phrase_to_segments(primary_text, active_segments)
-            alternatives = unique_candidates[1:4]
+            alternatives = unique_candidates[1:5]
     else:
         primary_text = "감지된 발화 구간이 없습니다"
         translation_ko = primary_text
@@ -787,6 +820,8 @@ def analyze_visemes_and_estimate(
         "phonetic_reading": phonetic_reading,
         "syllable_draft": syllable_draft,
         "confidence": round(speech_conf, 2),
+        "top_dtw_similarity": round(float(unique_candidates[0]["dtw_similarity"]), 4) if (obs_seq and lex_matches and unique_candidates) else 0.0,
+        "has_custom_candidates": bool(custom_entries),
         "alternatives": alternatives,
         "notes": notes,
     }

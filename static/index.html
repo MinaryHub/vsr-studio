@@ -122,16 +122,21 @@
           </div>
           <div class="camera-controls">
             <h3>정면 입모양 촬영 가이드</h3>
+            <div id="camQualityStrip" class="cam-quality-strip" aria-live="polite">
+              <span id="camPoseChip" class="cam-qchip">정면 각도: 대기</span>
+              <span id="camSizeChip" class="cam-qchip">입술 크기: 대기</span>
+              <span id="camLightChip" class="cam-qchip">조명 상태: 대기</span>
+            </div>
             <ul class="guide-list">
-              <li>얼굴을 가이드 타원 안에 두고 입술이 조명을 고르게 받도록 맞춰 주세요.</li>
-              <li>녹화 시 마이크는 요청하지 않으며, 순수 비디오 프레임만 캡처됩니다.</li>
-              <li>짧은 한 문장(2~8초)을 또렷하게 발음하면 비젬 분할이 더욱 선명해집니다.</li>
+              <li><strong>정면 응시</strong>: 측면 각도(Yaw)가 크면 원순(오/우) 오탐이 발생하므로 카메라 렌즈 정면을 바라봐 주세요.</li>
+              <li><strong>0.5초 영점 보정</strong>: 녹화 시작 직후 0.5초간 입을 자연스럽게 다문 뒤 발화하면 개인별 입매 영점이 자동 보정됩니다.</li>
+              <li><strong>힌트·VLM 활용</strong>: 후보 문장을 쉼표(<code>,</code>)로 입력하거나 우측 상단 <strong>AI 엔진 설정</strong>에서 Gemini API 키를 연결하면 자유 문장 적중률이 크게 높아집니다.</li>
             </ul>
             <div class="cam-btn-row">
               <button type="button" id="startCameraBtn" class="btn btn-secondary">카메라 켜기</button>
               <button type="button" id="recordToggleBtn" class="btn btn-amber" disabled>녹화 시작</button>
             </div>
-            <p id="cameraStatusText" class="field-note">대기 중 — '카메라 켜기'를 눌러 무음 촬영을 준비하세요.</p>
+            <p id="cameraStatusText" class="field-note">대기 중 — '카메라 켜기'를 눌러 실시간 각도·입술 추적 가이드를 확인하세요.</p>
           </div>
         </div>
       </div>
