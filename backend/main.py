@@ -250,11 +250,12 @@ async def post_analyze(
             summary=summary,
             roi_buffers=kinematics["roi_buffers"],
             language_hint=language_hint,
+            context_hint=context_hint,
         )
 
         # Optionally invoke Gemini 4 VLM multimodal lip-reading
         analysis_engine = "local_kinematic"
-        model_used = "MediaPipe Tasks 3D + Phonotactic DTW"
+        model_used = "MediaPipe 3D + Viterbi + Soft-DTW"
         gemini_warning = ""
         language_estimation = local_est["language_estimation"]
         speech_estimation = local_est["speech_estimation"]
@@ -281,6 +282,7 @@ async def post_analyze(
                         viseme_segments=local_est["viseme_segments"],
                         language_hint=language_hint,
                         context_hint=context_hint,
+                        local_est=local_est,
                     )
                     merged = merge_gemini_result(local_est, gem_resp)
                     language_estimation = merged["language_estimation"]

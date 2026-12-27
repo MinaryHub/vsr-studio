@@ -1,4 +1,4 @@
-"""Gemini 4 Multimodal Visual Speech Recognition (Interactions API)."""
+"""Gemini 4 Multimodal Visual Speech Recognition with Chain-of-Phonetics & G2V Reranking."""
 
 from __future__ import annotations
 
@@ -10,6 +10,12 @@ from typing import Any
 
 from google import genai
 
+from backend.g2v_lexicon import (
+    anchor_prosody_consistency,
+    compile_phrase_g2v,
+    soft_posterior_dtw_similarity,
+)
+
 SUPPORTED_MODELS: list[str] = ["gemini-4-neon", "gemini-helium", "gemini-4-carbon"]
 
 _ENV_KEY_CACHE: dict[str, Any] = {"checked": False, "key": "", "valid": False, "message": ""}
@@ -18,6 +24,8 @@ LIP_READ_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "detected_speech": {"type": "boolean"},
+        "observed_syllable_count": {"type": "integer"},
+        "visual_phoneme_trace": {"type": "string"},
         "language_code": {"type": "string"},
         "language_name_ko": {"type": "string"},
         "language_confidence": {"type": "number"},
@@ -71,6 +79,8 @@ LIP_READ_SCHEMA: dict[str, Any] = {
     },
     "required": [
         "detected_speech",
+        "observed_syllable_count",
+        "visual_phoneme_trace",
         "language_code",
         "language_name_ko",
         "language_confidence",
@@ -143,7 +153,6 @@ def verify_gemini_key(api_key: str, force_refresh: bool = False) -> dict[str, An
             msg = f"Gemini 연결 확인 실패: {err_text[:180]}"
         res = {"valid": False, "model_tested": "gemini-helium", "message": msg}
 
-    # Cache only when key matches current env key so user UI checks always re-verify freshly
     if clean_key == resolve_api_key(None):
         _ENV_KEY_CACHE.update({"checked": True, "key": clean_key, "valid": res["valid"], "message": res["message"]})
     return res
@@ -164,48 +173,60 @@ def _build_prompt(
     viseme_segments: list[dict[str, Any]],
     language_hint: str,
     context_hint: str,
+    local_est: dict[str, Any] | None = None,
 ) -> str:
     timeline_lines = []
-    for seg in viseme_segments[:40]:
+    for seg in viseme_segments[:44]:
         if seg["viseme"] == "SIL":
             continue
         timeline_lines.append(
             f"- {seg['start_sec']:.2f}s~{seg['end_sec']:.2f}s: {seg['viseme']} ({seg['label_ko']}, {seg['phonemes_ko']} / {seg['phonemes_en']}), "
-            f"MAR={seg['avg_mar']:.3f}, pucker={seg['avg_pucker']:.2f}"
+            f"MAR={seg['avg_mar']:.3f}, pucker={seg['avg_pucker']:.2f}, spread={seg.get('avg_spread', 0):.2f}"
         )
     timeline_str = "\n".join(timeline_lines) if timeline_lines else "(활성 발화 세그먼트 없음)"
     hint_lang_desc = language_hint if language_hint != "auto" else "자동 감지(지정 안 됨)"
     ctx_desc = context_hint.strip() if context_hint.strip() else "없음"
 
+    local_hyp_str = "없음"
+    syllable_draft = ""
+    if local_est:
+        se = local_est.get("speech_estimation", {})
+        syllable_draft = se.get("syllable_draft", "")
+        hyps = [f"1) {se.get('primary_text', '')} (신뢰도 {se.get('confidence', 0):.2f})"]
+        for idx, alt in enumerate(se.get("alternatives") or [], start=2):
+            hyps.append(f"{idx}) {alt.get('text', '')} (신뢰도 {alt.get('confidence', 0):.2f})")
+        local_hyp_str = " / ".join(hyps)
+
     return f"""당신은 세계 최고 수준의 시각 음성인식(Visual Speech Recognition, 독화술·입모양 판독) 및 조음 음성학 전문가입니다.
-제공된 영상은 오디오 트랙이 물리적으로 완전히 제거된 무음 영상이며, 함께 첨부된 이미지는 각 시점의 입술 영역(Mouth ROI)을 시간순으로 정렬한 콘택트 시트입니다.
+제공된 영상은 오디오 트랙이 물리적으로 완전히 제거된 무음 영상이며, 함께 첨부된 콘택트 시트는 개구 극대점(모음 핵)·양순 폐쇄 극소점(ㅁ/ㅂ/ㅍ)·원순(오/우)·순치(f/v) 극점을 보존해 시간순 정렬한 고해상도 입술(Mouth ROI) 이미지입니다.
 
-[분석 목표]
-오직 화자의 입술 개폐, 입꼬리 펼침/오므림, 치아 노출, 양순 폐쇄(ㅁ/ㅂ/ㅍ), 순치 마찰(f/v), 턱 움직임, 표정/문맥 단서만을 바탕으로:
-1. 화자가 사용하는 언어를 추정하고 확률 분포와 조음 음성학적 근거를 제시하세요.
-2. 화자가 말하는 문장(발화 내용)을 가장 자연스럽게 추정하세요.
-3. 동형입모양(homophene) 가능성을 고려해 대안 후보 2~4개를 함께 제시하세요.
-4. 타임스탬프 구간별 단어/조음 단서를 정렬하세요.
-5. 모든 설명, 근거, 번역, 주의사항은 반드시 한국어로 작성하세요.
+[2단계 조음 판독 절차 (Chain-of-Phonetics)]
+1단계: 먼저 `observed_syllable_count`와 `visual_phoneme_trace`에 영상 속 실제 입술 움직임(양순 폐쇄 횟수·시점, 원순 돌출 시점, 치아 노출 평순 시점, 개구 모음 횟수)을 시간순으로 정확히 기록하세요.
+2단계: 1단계의 양순 폐쇄(ㅁ/ㅂ/ㅍ) 위치 및 음절 수와 모순되지 않는 가장 자연스러운 발화 문장을 `primary_text`로 추론하고, 동형입모양(homophene) 대안 후보 3개를 `alternatives`에 제시하세요.
+- 로컬 Soft-DTW 상위 후보가 실제 입모양 프레임과 일치하면 채택·보정하고, 영상이 사전 외 자유 문장이라면 로컬 후보에 얽매이지 말고 실제 입모양과 문맥에 맞는 자유 문장을 추론하세요.
+- 모든 설명, 근거, 번역, 주의사항은 반드시 한국어로 작성하세요.
 
-[MediaPipe 3D 입술 동역학 계측 데이터]
+[3D 포즈 보정 입술 동역학 & 구강 픽셀 계측치]
 - 영상 길이: {kinematics_summary.get('duration_sec', 0):.2f}초 ({kinematics_summary.get('fps', 24):.1f} FPS)
-- 입 벌림(MAR) 범위: min={kinematics_summary.get('mar_min', 0):.3f}, max={kinematics_summary.get('mar_max', 0):.3f}, mean={kinematics_summary.get('mar_mean', 0):.3f}
-- 원순(Pucker) 최대: {kinematics_summary.get('pucker_max', 0):.2f}, 평순(Spread) 최대: {kinematics_summary.get('spread_max', 0):.2f}, 순치(f/v) 최대: {kinematics_summary.get('labiodental_max', 0):.2f}
-- 추정 음절 수: {prosody.get('syllable_count', 0)}개, 음절 속도: {prosody.get('syllable_rate_hz', 0):.2f} Hz, 음절 간격 변동계수(CV): {prosody.get('isochrony_cv', 0):.3f}
-- 비젬 프레임 비율: {json.dumps(viseme_ratios, ensure_ascii=False)}
+- 입 벌림(MAR): min={kinematics_summary.get('mar_min', 0):.3f}, max={kinematics_summary.get('mar_max', 0):.3f}, range={kinematics_summary.get('mar_range', 0):.3f}
+- 원순(Pucker) 최대: {kinematics_summary.get('pucker_max', 0):.2f}, 3D 입술 돌출(Protrusion) 최대: {kinematics_summary.get('protrusion_max', 0):.2f}
+- 평순(Spread) 최대: {kinematics_summary.get('spread_max', 0):.2f}, 순치(f/v) 최대: {kinematics_summary.get('labiodental_max', 0):.2f}
+- 상악 치아 노출(Teeth) 최대: {kinematics_summary.get('teeth_max', 0):.2f}, 구강 암부 개방(Cavity) 최대: {kinematics_summary.get('cavity_max', 0):.2f}, 머리 회전(Yaw) 최대: {kinematics_summary.get('head_yaw_max', 0):.2f}
+- 검출 음절 핵: {prosody.get('syllable_count', 0)}개, 속도: {prosody.get('syllable_rate_hz', 0):.2f} Hz, 간격 변동계수(CV): {prosody.get('isochrony_cv', 0):.3f}
+- 음절별 시각 조음 초안: {syllable_draft or '(없음)'}
+- 비젬 비율: {json.dumps(viseme_ratios, ensure_ascii=False)}
+- 로컬 Soft-DTW 참고 가설: {local_hyp_str}
 
-[비젬 타임라인]
+[Viterbi 비젬 타임라인]
 {timeline_str}
 
 [사용자 추가 정보]
 - 언어 힌트: {hint_lang_desc}
-- 상황/주제 힌트: {ctx_desc}
+- 상황/후보 문장 힌트: {ctx_desc}
 
 [응답 규칙]
 - 반드시 지정된 JSON 스키마만 출력하세요.
-- language_code는 ISO 639-1 소문자(예: ko, en, ja, zh, es)로 작성하세요.
-- 무음 입모양 추정 특성상 과신하지 말고, 입모양이 불분명하거나 동형입모양이 많으면 현실적인 confidence(0.25~0.88)를 부여하고 notes에 한계와 근거를 솔직히 명시하세요."""
+- language_code는 ISO 639-1 소문자(예: ko, en, ja, zh, es)로 작성하세요."""
 
 
 def _invoke_model(
@@ -237,7 +258,7 @@ def _invoke_model(
     if use_processing_opts:
         video_block["processing"] = {
             "type": "static",
-            "fps": 10,
+            "fps": 15,
             "content_layers": ["frames"],
         }
 
@@ -277,12 +298,9 @@ def analyze_with_gemini(
     viseme_segments: list[dict[str, Any]],
     language_hint: str = "auto",
     context_hint: str = "",
+    local_est: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run silent visual speech recognition using Gemini 4 Interactions API.
-
-    Tries preferred_model first (default gemini-4-neon), retries without custom
-    `processing` dict if rejected, and falls back to `gemini-helium` if needed.
-    """
+    """Run silent visual speech recognition using Gemini 4 Interactions API."""
     model_order = [preferred_model] if preferred_model in SUPPORTED_MODELS else ["gemini-4-neon"]
     if "gemini-helium" not in model_order:
         model_order.append("gemini-helium")
@@ -294,6 +312,7 @@ def analyze_with_gemini(
         viseme_segments=viseme_segments,
         language_hint=language_hint,
         context_hint=context_hint,
+        local_est=local_est,
     )
     client = genai.Client(api_key=api_key, http_options={"timeout": 90_000})
 
@@ -313,7 +332,6 @@ def analyze_with_gemini(
             except Exception as exc:
                 last_error = exc
                 err_str = str(exc)
-                # Retry without processing dict only on likely schema/parameter error
                 if use_proc and ("processing" in err_str.lower() or "invalid" in err_str.lower() or "400" in err_str):
                     continue
                 break
@@ -321,8 +339,33 @@ def analyze_with_gemini(
     raise RuntimeError(f"Gemini 분석 호출 실패: {last_error}")
 
 
+def _score_text_against_posteriors(
+    text: str,
+    lang_code: str,
+    local_est: dict[str, Any],
+) -> float | None:
+    post = local_est.get("active_posteriors")
+    anchors = local_est.get("obs_anchors")
+    if post is None or getattr(post, "shape", (0,))[0] == 0 or not text.strip():
+        return None
+    g2v = compile_phrase_g2v(text, lang=lang_code)
+    if not g2v["idxs"]:
+        return None
+    soft_s = soft_posterior_dtw_similarity(post, g2v["idxs"])
+    if anchors:
+        anc_s = anchor_prosody_consistency(
+            obs_syllables=anchors.get("syllables", 1),
+            obs_bi_count=anchors.get("bilabial_count", 0),
+            obs_ld_present=anchors.get("labiodental_present", False),
+            obs_rd_count=anchors.get("round_count", 0),
+            entry=g2v,
+        )
+        return 0.72 * soft_s + 0.28 * anc_s
+    return soft_s
+
+
 def merge_gemini_result(local_est: dict[str, Any], gemini_payload: dict[str, Any]) -> dict[str, Any]:
-    """Merge Gemini VLM output cleanly into our standardized frontend schema."""
+    """Merge Gemini VLM output with G2V Soft-DTW kinematic verification & reranking."""
     data = gemini_payload["result"]
     code = (data.get("language_code") or local_est["language_estimation"]["primary_code"]).lower()[:2]
     bcp47 = BCP47_BY_CODE.get(code, local_est["language_estimation"]["bcp47"])
@@ -345,33 +388,78 @@ def merge_gemini_result(local_est: dict[str, Any], gemini_payload: dict[str, Any
         "primary_language": data.get("language_name_ko") or local_est["language_estimation"]["primary_language"],
         "primary_language_en": code.upper(),
         "bcp47": bcp47,
-        "confidence": round(max(0.0, min(1.0, float(data.get("language_confidence") or 0.6))), 2),
+        "confidence": round(max(0.0, min(1.0, float(data.get("language_confidence") or 0.65))), 2),
         "candidates": candidates,
         "reasoning": data.get("language_reasoning") or local_est["language_estimation"]["reasoning"],
     }
 
-    alts = []
-    for a in data.get("alternatives") or []:
-        a_code = (a.get("language_code") or code).lower()[:2]
-        alts.append({
-            "text": a.get("text") or "",
-            "language_code": a_code,
-            "language_name_ko": a_code.upper(),
-            "translation_ko": a.get("translation_ko") or a.get("text") or "",
-            "roman": "",
-            "confidence": round(max(0.0, min(1.0, float(a.get("confidence") or 0.35))), 2),
+    # Build unified candidate list from Gemini primary + alternatives and verify with G2V Soft-DTW
+    raw_pool: list[dict[str, Any]] = []
+    p_text = (data.get("primary_text") or "").strip()
+    if p_text:
+        raw_pool.append({
+            "text": p_text,
+            "language_code": code,
+            "translation_ko": data.get("translation_ko") or p_text,
+            "vlm_conf": max(0.0, min(1.0, float(data.get("speech_confidence") or 0.6))),
+            "is_primary": True,
         })
 
+    for a in data.get("alternatives") or []:
+        a_text = (a.get("text") or "").strip()
+        if not a_text or any(x["text"] == a_text for x in raw_pool):
+            continue
+        a_code = (a.get("language_code") or code).lower()[:2]
+        raw_pool.append({
+            "text": a_text,
+            "language_code": a_code,
+            "translation_ko": a.get("translation_ko") or a_text,
+            "vlm_conf": max(0.0, min(1.0, float(a.get("confidence") or 0.4))),
+            "is_primary": False,
+        })
+
+    for item in raw_pool:
+        kin_fit = _score_text_against_posteriors(item["text"], item["language_code"], local_est)
+        if kin_fit is not None:
+            # Blend 68% Gemini VLM confidence + 32% measured 3D lip-kinematic alignment
+            item["final_conf"] = 0.68 * item["vlm_conf"] + 0.32 * kin_fit + (0.04 if item["is_primary"] else 0.0)
+        else:
+            item["final_conf"] = item["vlm_conf"]
+
+    raw_pool.sort(key=lambda x: x["final_conf"], reverse=True)
+    if raw_pool:
+        top = raw_pool[0]
+        primary_out = top["text"]
+        trans_out = top["translation_ko"]
+        conf_out = round(max(0.20, min(0.96, top["final_conf"])), 2)
+        alts = [
+            {
+                "text": r["text"],
+                "language_code": r["language_code"],
+                "language_name_ko": r["language_code"].upper(),
+                "translation_ko": r["translation_ko"],
+                "roman": "",
+                "confidence": round(max(0.15, min(0.92, r["final_conf"])), 2),
+            }
+            for r in raw_pool[1:4]
+        ]
+    else:
+        primary_out = local_est["speech_estimation"]["primary_text"]
+        trans_out = local_est["speech_estimation"]["translation_ko"]
+        conf_out = local_est["speech_estimation"]["confidence"]
+        alts = local_est["speech_estimation"]["alternatives"]
+
+    trace_note = (data.get("visual_phoneme_trace") or "").strip()
     speech_estimation = {
-        "primary_text": data.get("primary_text") or local_est["speech_estimation"]["primary_text"],
-        "translation_ko": data.get("translation_ko") or data.get("primary_text") or "",
+        "primary_text": primary_out,
+        "translation_ko": trans_out,
         "phonetic_reading": data.get("phonetic_reading") or local_est["speech_estimation"]["phonetic_reading"],
-        "confidence": round(max(0.0, min(1.0, float(data.get("speech_confidence") or 0.55))), 2),
+        "syllable_draft": trace_note or local_est["speech_estimation"].get("syllable_draft", ""),
+        "confidence": conf_out,
         "alternatives": alts,
         "notes": data.get("notes") or "",
     }
 
-    # Enrich Gemini aligned segments with matching MediaPipe mouth thumbnails
     base_segs = local_est["viseme_segments"]
     merged_aligned = []
     for idx, seg in enumerate(data.get("aligned_segments") or []):

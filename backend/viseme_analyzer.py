@@ -1,4 +1,4 @@
-"""Viseme segmentation, syllable prosody metrics, and local phonotactic/DTW estimator."""
+"""9-State Viterbi HMM viseme decoder, bigram phonotactics, and Soft-DTW estimator."""
 
 from __future__ import annotations
 
@@ -8,7 +8,19 @@ from typing import Any
 
 import numpy as np
 
+from backend.g2v_lexicon import (
+    ACTIVE_VISEMES,
+    COMPILED_LEXICON,
+    anchor_prosody_consistency,
+    discrete_nw_similarity,
+    parse_custom_candidates,
+    reconstruct_syllable_draft,
+    soft_posterior_dtw_similarity,
+)
 from backend.lip_tracker import encode_roi_thumbnail
+
+ALL_STATES: tuple[str, ...] = ("SIL",) + ACTIVE_VISEMES
+STATE_TO_IDX: dict[str, int] = {s: i for i, s in enumerate(ALL_STATES)}
 
 VISEME_META: dict[str, dict[str, str]] = {
     "SIL": {
@@ -102,272 +114,272 @@ LANG_META: dict[str, dict[str, str]] = {
     "es": {"name_ko": "스페인어", "name_en": "Spanish", "bcp47": "es-ES", "flag": "ES"},
 }
 
-# Short aliases for concise lexicon transcription
-S_BI = "BILABIAL"
-S_LD = "LABIODENTAL"
-S_RD = "ROUND_VOWEL"
-S_OP = "OPEN_VOWEL"
-S_SP = "SPREAD_VOWEL"
-S_CU = "CLOSE_UNROUNDED"
-S_PR = "PALATAL_ROUND"
-S_DA = "DENTAL_ALVEOLAR"
 
-# Confusion costs between distinct viseme classes (lower = more homophene-like)
-_PARTIAL_COST: dict[tuple[str, str], float] = {
-    (S_RD, S_PR): 0.40,
-    (S_PR, S_RD): 0.40,
-    (S_SP, S_DA): 0.42,
-    (S_DA, S_SP): 0.42,
-    (S_CU, S_DA): 0.38,
-    (S_DA, S_CU): 0.38,
-    (S_CU, S_SP): 0.45,
-    (S_SP, S_CU): 0.45,
-    (S_OP, S_SP): 0.55,
-    (S_SP, S_OP): 0.55,
-    (S_OP, S_DA): 0.58,
-    (S_DA, S_OP): 0.58,
-    (S_BI, S_LD): 0.42,
-    (S_LD, S_BI): 0.42,
-    (S_LD, S_DA): 0.52,
-    (S_DA, S_LD): 0.52,
-    (S_RD, S_OP): 0.62,
-    (S_OP, S_RD): 0.62,
-}
+def _build_transition_log_matrix() -> np.ndarray:
+    """Build 9x9 HMM log-transition bonus matrix regularizing single-frame flicker."""
+    n = len(ALL_STATES)
+    trans = np.full((n, n), -0.55, dtype=np.float32)
+    for i, st in enumerate(ALL_STATES):
+        if st == "SIL":
+            trans[i, i] = 0.42
+        elif st in ("BILABIAL", "LABIODENTAL"):
+            # Stops/fricatives are naturally brief (2-5 frames) and transition cleanly into vowels
+            trans[i, i] = 0.22
+        elif st == "DENTAL_ALVEOLAR":
+            trans[i, i] = 0.25
+        else:
+            # Vowel nuclei sustain smoothly across frames
+            trans[i, i] = 0.46
 
-# Multilingual viseme phrase lexicon (~62 everyday utterances)
-VISEME_LEXICON: list[dict[str, Any]] = [
-    # Korean
-    {"lang": "ko", "text": "안녕하세요", "translation_ko": "안녕하세요", "roman": "an-nyeong-ha-se-yo", "seq": [S_OP, S_DA, S_OP, S_OP, S_SP, S_DA, S_SP, S_RD]},
-    {"lang": "ko", "text": "안녕하세요 반갑습니다", "translation_ko": "안녕하세요 반갑습니다", "roman": "an-nyeong-ha-se-yo ban-gap-seum-ni-da", "seq": [S_OP, S_DA, S_OP, S_SP, S_RD, S_BI, S_OP, S_BI, S_CU, S_BI, S_SP, S_OP]},
-    {"lang": "ko", "text": "감사합니다", "translation_ko": "감사합니다", "roman": "gam-sa-ham-ni-da", "seq": [S_OP, S_BI, S_DA, S_OP, S_BI, S_SP, S_OP]},
-    {"lang": "ko", "text": "고맙습니다", "translation_ko": "고맙습니다", "roman": "go-map-seum-ni-da", "seq": [S_RD, S_BI, S_OP, S_BI, S_CU, S_BI, S_SP, S_OP]},
-    {"lang": "ko", "text": "죄송합니다", "translation_ko": "죄송합니다", "roman": "joe-song-ham-ni-da", "seq": [S_PR, S_SP, S_RD, S_OP, S_BI, S_SP, S_OP]},
-    {"lang": "ko", "text": "미안합니다", "translation_ko": "미안합니다", "roman": "mi-an-ham-ni-da", "seq": [S_BI, S_SP, S_OP, S_DA, S_OP, S_BI, S_SP, S_OP]},
-    {"lang": "ko", "text": "반갑습니다", "translation_ko": "반갑습니다", "roman": "ban-gap-seum-ni-da", "seq": [S_BI, S_OP, S_DA, S_OP, S_BI, S_CU, S_BI, S_SP, S_OP]},
-    {"lang": "ko", "text": "도와주세요", "translation_ko": "도와주세요", "roman": "do-wa-ju-se-yo", "seq": [S_DA, S_RD, S_OP, S_PR, S_RD, S_DA, S_SP, S_RD]},
-    {"lang": "ko", "text": "사랑합니다", "translation_ko": "사랑합니다", "roman": "sa-rang-ham-ni-da", "seq": [S_DA, S_OP, S_DA, S_OP, S_BI, S_SP, S_OP]},
-    {"lang": "ko", "text": "잠시만 기다려 주세요", "translation_ko": "잠시만 기다려 주세요", "roman": "jam-si-man gi-da-ryeo ju-se-yo", "seq": [S_DA, S_OP, S_BI, S_SP, S_BI, S_OP, S_SP, S_OP, S_PR, S_RD, S_SP, S_RD]},
-    {"lang": "ko", "text": "네 알겠습니다", "translation_ko": "네 알겠습니다", "roman": "ne al-get-seum-ni-da", "seq": [S_DA, S_SP, S_OP, S_SP, S_DA, S_CU, S_BI, S_SP, S_OP]},
-    {"lang": "ko", "text": "이거 얼마예요", "translation_ko": "이거 얼마예요", "roman": "i-geo eol-ma-ye-yo", "seq": [S_SP, S_OP, S_BI, S_OP, S_SP, S_RD]},
-    {"lang": "ko", "text": "어디로 가야 하나요", "translation_ko": "어디로 가야 하나요", "roman": "eo-di-ro ga-ya ha-na-yo", "seq": [S_OP, S_SP, S_RD, S_OP, S_DA, S_OP, S_RD]},
-    {"lang": "ko", "text": "좋은 하루 보내세요", "translation_ko": "좋은 하루 보내세요", "roman": "jo-eun ha-ru bo-nae-se-yo", "seq": [S_RD, S_CU, S_OP, S_RD, S_BI, S_RD, S_SP, S_RD]},
-    {"lang": "ko", "text": "오늘 날씨가 좋네요", "translation_ko": "오늘 날씨가 좋네요", "roman": "o-neul nal-ssi-ga jon-ne-yo", "seq": [S_RD, S_CU, S_OP, S_SP, S_OP, S_RD, S_SP, S_RD]},
-    {"lang": "ko", "text": "천천히 말씀해 주세요", "translation_ko": "천천히 말씀해 주세요", "roman": "cheon-cheon-hi mal-sseum-hae ju-se-yo", "seq": [S_PR, S_OP, S_PR, S_SP, S_BI, S_OP, S_CU, S_BI, S_OP, S_RD, S_SP, S_RD]},
-    {"lang": "ko", "text": "잘 지내셨어요", "translation_ko": "잘 지내셨어요", "roman": "jal ji-nae-syeot-seo-yo", "seq": [S_DA, S_OP, S_SP, S_OP, S_DA, S_OP, S_RD]},
-    {"lang": "ko", "text": "지금 몇 시예요", "translation_ko": "지금 몇 시예요", "roman": "ji-geum myeot si-ye-yo", "seq": [S_SP, S_CU, S_BI, S_OP, S_SP, S_RD]},
-    {"lang": "ko", "text": "여기 있어요", "translation_ko": "여기 있어요", "roman": "yeo-gi it-seo-yo", "seq": [S_OP, S_SP, S_DA, S_OP, S_RD]},
-    {"lang": "ko", "text": "괜찮습니다", "translation_ko": "괜찮습니다", "roman": "gwaen-chan-seum-ni-da", "seq": [S_RD, S_SP, S_OP, S_CU, S_BI, S_SP, S_OP]},
-    {"lang": "ko", "text": "실례합니다", "translation_ko": "실례합니다", "roman": "sil-lye-ham-ni-da", "seq": [S_DA, S_SP, S_OP, S_BI, S_SP, S_OP]},
-    {"lang": "ko", "text": "다시 말해 주세요", "translation_ko": "다시 말해 주세요", "roman": "da-si mal-hae ju-se-yo", "seq": [S_DA, S_OP, S_SP, S_BI, S_OP, S_PR, S_RD, S_SP, S_RD]},
-    {"lang": "ko", "text": "밥 먹었어요", "translation_ko": "밥 먹었어요", "roman": "bap meo-geo-sseo-yo", "seq": [S_BI, S_OP, S_BI, S_OP, S_DA, S_OP, S_RD]},
-    {"lang": "ko", "text": "조심하세요", "translation_ko": "조심하세요", "roman": "jo-sim-ha-se-yo", "seq": [S_RD, S_SP, S_BI, S_OP, S_DA, S_SP, S_RD]},
-    {"lang": "ko", "text": "만나서 반갑습니다", "translation_ko": "만나서 반갑습니다", "roman": "man-na-seo ban-gap-seum-ni-da", "seq": [S_BI, S_OP, S_DA, S_OP, S_BI, S_OP, S_BI, S_CU, S_BI, S_SP, S_OP]},
-    # English
-    {"lang": "en", "text": "Hello", "translation_ko": "안녕하세요", "roman": "hə-loʊ", "seq": [S_OP, S_DA, S_RD]},
-    {"lang": "en", "text": "Hello, nice to meet you", "translation_ko": "안녕하세요, 만나서 반갑습니다", "roman": "hə-loʊ naɪs tu miːt juː", "seq": [S_OP, S_RD, S_DA, S_OP, S_SP, S_RD, S_BI, S_SP, S_DA, S_RD]},
-    {"lang": "en", "text": "Thank you very much", "translation_ko": "대단히 감사합니다", "roman": "θæŋk juː vɛ-ri mʌtʃ", "seq": [S_DA, S_OP, S_RD, S_LD, S_SP, S_BI, S_OP, S_PR]},
-    {"lang": "en", "text": "How are you doing", "translation_ko": "잘 지내시나요", "roman": "haʊ ɑːr juː duː-ɪŋ", "seq": [S_OP, S_RD, S_OP, S_RD, S_DA, S_RD, S_SP]},
-    {"lang": "en", "text": "Please help me", "translation_ko": "제발 도와주세요", "roman": "pliːz hɛlp miː", "seq": [S_BI, S_SP, S_DA, S_OP, S_BI, S_SP]},
-    {"lang": "en", "text": "Excuse me", "translation_ko": "실례합니다", "roman": "ɪk-skjuːz miː", "seq": [S_SP, S_DA, S_RD, S_BI, S_SP]},
-    {"lang": "en", "text": "Good morning", "translation_ko": "좋은 아침입니다", "roman": "ɡʊd mɔːr-nɪŋ", "seq": [S_RD, S_DA, S_BI, S_RD, S_DA, S_SP]},
-    {"lang": "en", "text": "Good afternoon", "translation_ko": "안녕하세요 (오후 인사)", "roman": "ɡʊd æf-tər-nuːn", "seq": [S_RD, S_OP, S_LD, S_DA, S_RD]},
-    {"lang": "en", "text": "See you later", "translation_ko": "나중에 봐요", "roman": "siː juː leɪ-tər", "seq": [S_DA, S_SP, S_RD, S_SP, S_OP]},
-    {"lang": "en", "text": "I love you", "translation_ko": "사랑해요", "roman": "aɪ lʌv juː", "seq": [S_OP, S_SP, S_DA, S_OP, S_LD, S_RD]},
-    {"lang": "en", "text": "What is your name", "translation_ko": "이름이 무엇인가요", "roman": "wʌt ɪz jʊər neɪm", "seq": [S_RD, S_OP, S_SP, S_RD, S_DA, S_SP, S_BI]},
-    {"lang": "en", "text": "Where are you going", "translation_ko": "어디 가시나요", "roman": "wɛər ɑːr juː ɡoʊ-ɪŋ", "seq": [S_RD, S_OP, S_RD, S_RD, S_SP]},
-    {"lang": "en", "text": "Have a nice day", "translation_ko": "좋은 하루 보내세요", "roman": "hæv ə naɪs deɪ", "seq": [S_OP, S_LD, S_OP, S_DA, S_OP, S_SP]},
-    {"lang": "en", "text": "I am very happy", "translation_ko": "저는 정말 기뻐요", "roman": "aɪ æm vɛ-ri hæ-pi", "seq": [S_OP, S_BI, S_LD, S_OP, S_SP, S_OP, S_BI, S_SP]},
-    {"lang": "en", "text": "Can you hear me", "translation_ko": "제 말 들리시나요", "roman": "kæn juː hɪər miː", "seq": [S_OP, S_DA, S_RD, S_SP, S_BI, S_SP]},
-    {"lang": "en", "text": "Wait a minute please", "translation_ko": "잠시만 기다려 주세요", "roman": "weɪt ə mɪ-nɪt pliːz", "seq": [S_RD, S_SP, S_BI, S_SP, S_DA, S_BI, S_SP]},
-    {"lang": "en", "text": "Yes I understand", "translation_ko": "네 이해했습니다", "roman": "jɛs aɪ ʌn-dər-stænd", "seq": [S_SP, S_DA, S_OP, S_DA, S_OP]},
-    {"lang": "en", "text": "Welcome everyone", "translation_ko": "모두 환영합니다", "roman": "wɛl-kʌm ɛv-ri-wʌn", "seq": [S_RD, S_OP, S_BI, S_OP, S_LD, S_SP, S_RD, S_OP]},
-    {"lang": "en", "text": "I am sorry", "translation_ko": "죄송합니다", "roman": "aɪ æm sɑː-ri", "seq": [S_OP, S_BI, S_DA, S_OP, S_SP]},
-    {"lang": "en", "text": "Five four three two one", "translation_ko": "5, 4, 3, 2, 1", "roman": "faɪv fɔːr θriː tuː wʌn", "seq": [S_LD, S_OP, S_LD, S_RD, S_SP, S_RD, S_RD, S_OP]},
-    # Japanese
-    {"lang": "ja", "text": "こんにちは", "translation_ko": "안녕하세요", "roman": "ko-n-ni-chi-wa", "seq": [S_RD, S_DA, S_SP, S_PR, S_OP]},
-    {"lang": "ja", "text": "おはようございます", "translation_ko": "좋은 아침입니다", "roman": "o-ha-yo-u go-za-i-ma-su", "seq": [S_RD, S_OP, S_RD, S_OP, S_SP, S_BI, S_OP, S_CU]},
-    {"lang": "ja", "text": "ありがとうございます", "translation_ko": "감사합니다", "roman": "a-ri-ga-to-u go-za-i-ma-su", "seq": [S_OP, S_SP, S_OP, S_RD, S_OP, S_SP, S_BI, S_OP, S_CU]},
-    {"lang": "ja", "text": "すみません", "translation_ko": "죄송합니다 / 실례합니다", "roman": "su-mi-ma-se-n", "seq": [S_DA, S_CU, S_BI, S_SP, S_BI, S_OP, S_DA, S_SP]},
-    {"lang": "ja", "text": "はじめまして", "translation_ko": "처음 뵙겠습니다", "roman": "ha-ji-me-ma-shi-te", "seq": [S_OP, S_SP, S_BI, S_SP, S_BI, S_OP, S_PR, S_SP]},
-    {"lang": "ja", "text": "さようなら", "translation_ko": "안녕히 가세요", "roman": "sa-yo-u-na-ra", "seq": [S_DA, S_OP, S_RD, S_DA, S_OP]},
-    {"lang": "ja", "text": "おやすみなさい", "translation_ko": "안녕히 주무세요", "roman": "o-ya-su-mi-na-sa-i", "seq": [S_RD, S_OP, S_CU, S_BI, S_SP, S_OP, S_SP]},
-    {"lang": "ja", "text": "お願いします", "translation_ko": "부탁드립니다", "roman": "o-ne-ga-i-shi-ma-su", "seq": [S_RD, S_SP, S_OP, S_SP, S_PR, S_BI, S_OP, S_CU]},
-    # Chinese
-    {"lang": "zh", "text": "你好", "translation_ko": "안녕하세요", "roman": "nǐ hǎo", "seq": [S_DA, S_SP, S_OP, S_RD]},
-    {"lang": "zh", "text": "很高兴认识你", "translation_ko": "만나서 반갑습니다", "roman": "hěn gāo xìng rèn shi nǐ", "seq": [S_OP, S_RD, S_SP, S_PR, S_SP, S_DA, S_SP]},
-    {"lang": "zh", "text": "非常感谢", "translation_ko": "대단히 감사합니다", "roman": "fēi cháng gǎn xiè", "seq": [S_LD, S_SP, S_PR, S_OP, S_DA, S_SP]},
-    {"lang": "zh", "text": "谢谢你", "translation_ko": "감사합니다", "roman": "xiè xie nǐ", "seq": [S_SP, S_SP, S_DA, S_SP]},
-    {"lang": "zh", "text": "对不起", "translation_ko": "죄송합니다", "roman": "duì bu qǐ", "seq": [S_RD, S_SP, S_BI, S_RD, S_PR, S_SP]},
-    {"lang": "zh", "text": "早上好", "translation_ko": "좋은 아침입니다", "roman": "zǎo shang hǎo", "seq": [S_DA, S_OP, S_RD, S_PR, S_OP, S_RD]},
-    {"lang": "zh", "text": "请等一下", "translation_ko": "잠시만 기다려 주세요", "roman": "qǐng děng yī xià", "seq": [S_SP, S_OP, S_SP, S_OP]},
-    # Spanish
-    {"lang": "es", "text": "Hola, mucho gusto", "translation_ko": "안녕하세요, 만나서 반갑습니다", "roman": "o-la mu-cho gus-to", "seq": [S_RD, S_DA, S_OP, S_BI, S_RD, S_PR, S_RD, S_DA, S_RD]},
-    {"lang": "es", "text": "Muchas gracias", "translation_ko": "정말 감사합니다", "roman": "mu-chas gra-cias", "seq": [S_BI, S_RD, S_PR, S_OP, S_DA, S_SP, S_OP]},
-    {"lang": "es", "text": "Buenos días", "translation_ko": "좋은 아침입니다", "roman": "bue-nos dí-as", "seq": [S_BI, S_RD, S_SP, S_RD, S_DA, S_SP, S_OP]},
-    {"lang": "es", "text": "Por favor", "translation_ko": "부탁합니다", "roman": "por fa-vor", "seq": [S_BI, S_RD, S_LD, S_OP, S_LD, S_RD]},
-    {"lang": "es", "text": "¿Cómo estás?", "translation_ko": "어떻게 지내시나요", "roman": "co-mo es-tás", "seq": [S_RD, S_BI, S_RD, S_SP, S_DA, S_OP]},
-]
+    # Encourage natural CV and VC transitions without over-penalizing stops
+    vowels = ("ROUND_VOWEL", "OPEN_VOWEL", "SPREAD_VOWEL", "CLOSE_UNROUNDED", "PALATAL_ROUND")
+    consonants = ("BILABIAL", "LABIODENTAL", "DENTAL_ALVEOLAR")
+    for c in consonants:
+        ci = STATE_TO_IDX[c]
+        for v in vowels:
+            vi = STATE_TO_IDX[v]
+            trans[ci, vi] = -0.18
+            trans[vi, ci] = -0.22
+    return trans
 
 
-def _sub_cost(a: str, b: str) -> float:
-    if a == b:
-        return 0.0
-    return _PARTIAL_COST.get((a, b), 1.0)
+TRANS_LOG_MAT = _build_transition_log_matrix()
 
 
-def _weighted_edit_distance(obs: list[str], ref: list[str]) -> float:
-    """Normalized Needleman-Wunsch / Levenshtein distance over viseme tokens."""
-    n, m = len(obs), len(ref)
-    if n == 0 and m == 0:
-        return 0.0
-    if n == 0 or m == 0:
-        return 1.0
-    gap = 0.65
-    dp = [[0.0] * (m + 1) for _ in range(n + 1)]
-    for i in range(1, n + 1):
-        dp[i][0] = i * gap
-    for j in range(1, m + 1):
-        dp[0][j] = j * gap
-    for i in range(1, n + 1):
-        oi = obs[i - 1]
-        for j in range(1, m + 1):
-            rj = ref[j - 1]
-            dp[i][j] = min(
-                dp[i - 1][j - 1] + _sub_cost(oi, rj),
-                dp[i - 1][j] + gap,
-                dp[i][j - 1] + gap,
-            )
-    return dp[n][m] / max(n, m)
+def _decode_viterbi_and_posteriors(frames: list[dict[str, Any]]) -> tuple[list[str], np.ndarray]:
+    """Compute 9-class frame log-emissions, 8D active posteriors, and globally optimal Viterbi path."""
+    n = len(frames)
+    num_states = len(ALL_STATES)
+    if n == 0:
+        return [], np.zeros((0, len(ACTIVE_VISEMES)), dtype=np.float32)
 
-
-def _classify_frame_visemes(frames: list[dict[str, Any]]) -> list[str]:
-    """Classify each frame into a viseme label using speaker-adaptive thresholds."""
     detected = [f for f in frames if f["detected"]]
     if not detected:
-        return ["SIL"] * len(frames)
+        return ["SIL"] * n, np.zeros((n, len(ACTIVE_VISEMES)), dtype=np.float32)
 
     mars = np.array([f["mar"] for f in detected], dtype=np.float32)
+    spreads = np.array([f.get("spread_score", 0.0) for f in detected], dtype=np.float32)
     p15 = float(np.percentile(mars, 15))
-    p50 = float(np.percentile(mars, 50))
     p85 = float(np.percentile(mars, 85))
     mar_max = float(np.max(mars))
     mar_span = max(mar_max - p15, 0.05)
+    spread_ref = max(0.40, float(np.percentile(spreads, 90)))
 
-    # Adaptive openness cutoff so subtle speakers still yield open vs closed vowels
-    open_thresh = max(0.14, p15 + 0.50 * mar_span)
-    spread_min_mar = max(0.06, p15 + 0.16 * mar_span)
-    sil_mar = min(0.055, p15 + 0.08 * mar_span)
+    open_thresh = max(0.135, p15 + 0.48 * mar_span)
+    spread_min_mar = max(0.050, p15 + 0.13 * mar_span)
+    sil_mar = min(0.052, p15 + 0.08 * mar_span)
 
-    raw_labels: list[str] = []
+    emissions = np.full((n, num_states), -4.0, dtype=np.float32)
+    active_posteriors = np.zeros((n, len(ACTIVE_VISEMES)), dtype=np.float32)
+
     for i, f in enumerate(frames):
         if not f["detected"]:
-            raw_labels.append("SIL")
+            emissions[i, 0] = 3.0
             continue
 
-        mar = f["mar"]
-        pucker = f["pucker_score"]
-        spread = f["spread_score"]
-        bilabial = f["bilabial_score"]
-        labiodental = f["labiodental_score"]
-        jaw = f["jaw_open"]
-        vel = f["velocity"]
+        mar = float(f["mar"])
+        pucker = float(f.get("pucker_score", 0.0))
+        spread = float(f.get("spread_score", 0.0))
+        spread_rel = min(1.0, spread / spread_ref)
+        prot = float(f.get("protrusion_score", 0.0))
+        bilabial = float(f.get("bilabial_score", 0.0))
+        labiodental = float(f.get("labiodental_score", 0.0))
+        teeth = float(f.get("teeth_score", 0.0))
+        cavity = float(f.get("cavity_score", 0.0))
+        jaw = float(f.get("jaw_open", 0.0))
+        vel = float(f.get("velocity", 0.0))
 
-        # Detect local closure valley flanked by open neighbors (classic /p, b, m/)
-        prev_mar = frames[i - 1]["mar"] if i > 0 and frames[i - 1]["detected"] else mar
-        next_mar = frames[i + 1]["mar"] if i + 1 < len(frames) and frames[i + 1]["detected"] else mar
-        prev2_mar = frames[i - 2]["mar"] if i > 1 and frames[i - 2]["detected"] else prev_mar
-        next2_mar = frames[i + 2]["mar"] if i + 2 < len(frames) and frames[i + 2]["detected"] else next_mar
-        flanked_by_open = (max(prev_mar, prev2_mar) > sil_mar + 0.035) or (max(next_mar, next2_mar) > sil_mar + 0.035)
+        prev_mar = float(frames[i - 1]["mar"]) if i > 0 and frames[i - 1]["detected"] else mar
+        next_mar = float(frames[i + 1]["mar"]) if i + 1 < n and frames[i + 1]["detected"] else mar
+        left_max = max(
+            (float(frames[k]["mar"]) for k in range(max(0, i - 8), i) if frames[k]["detected"]),
+            default=mar,
+        )
+        right_max = max(
+            (float(frames[k]["mar"]) for k in range(i + 1, min(n, i + 9)) if frames[k]["detected"]),
+            default=mar,
+        )
+        left_open = left_max > sil_mar + 0.038
+        right_open = right_max > sil_mar + 0.038
+        flanked_both = left_open and right_open
+        flanked_any = left_open or right_open
+        local_valley = (mar <= prev_mar + 0.004) and (mar <= next_mar + 0.004) and flanked_both
 
-        if labiodental >= 0.42 and 0.025 <= mar <= 0.18 and pucker < 0.36:
-            label = "LABIODENTAL"
-        elif bilabial >= 0.52 and mar < 0.068 and flanked_by_open:
-            label = "BILABIAL"
-        elif mar <= sil_mar and vel < 0.14 and pucker < 0.32 and not flanked_by_open:
-            label = "SIL"
-        elif mar <= sil_mar and vel < 0.09 and pucker < 0.28:
-            label = "SIL"
-        elif pucker >= 0.42 and mar <= open_thresh * 1.12:
-            if mar < 0.115 and spread > 0.18:
-                label = "PALATAL_ROUND"
-            else:
-                label = "ROUND_VOWEL"
-        elif mar >= open_thresh or (jaw >= 0.42 and pucker < 0.38):
-            if spread >= 0.48 and mar < max(0.29, p85 + 0.03):
-                label = "SPREAD_VOWEL"
-            else:
-                label = "OPEN_VOWEL"
-        elif pucker >= 0.32 and mar >= 0.065:
-            label = "PALATAL_ROUND" if mar < 0.13 else "ROUND_VOWEL"
-        elif mar >= spread_min_mar and spread >= 0.26:
-            label = "SPREAD_VOWEL"
-        elif 0.042 <= mar <= 0.125 and pucker < 0.22 and spread >= 0.12:
-            label = "CLOSE_UNROUNDED"
-        elif mar < 0.062 and flanked_by_open and bilabial >= 0.32:
-            label = "BILABIAL"
-        elif mar > sil_mar + 0.015 or vel >= 0.10:
-            label = "DENTAL_ALVEOLAR"
+        # 0: SIL (pre/post-utterance rest and long pauses)
+        s_sil = 0.0
+        if mar <= sil_mar + 0.008 and pucker < 0.28 and not flanked_both and bilabial < 0.56:
+            s_sil = 2.85 + max(0.0, sil_mar - mar) * 10.0
+        elif mar <= sil_mar and vel < 0.08 and not flanked_any and bilabial < 0.56:
+            s_sil = 2.4
         else:
-            label = "SIL"
-        raw_labels.append(label)
+            s_sil = -1.3 - mar * 6.0 - vel * 2.4
 
-    # 3-frame mode smoothing while preserving brief crisp BILABIAL closures
-    smoothed = list(raw_labels)
-    for i in range(1, len(raw_labels) - 1):
-        if raw_labels[i] == "BILABIAL" and raw_labels[i - 1] != "SIL" and raw_labels[i + 1] != "SIL":
-            continue
-        if raw_labels[i] == "LABIODENTAL":
-            continue
-        window = [raw_labels[i - 1], raw_labels[i], raw_labels[i + 1]]
-        most_common, count = Counter(window).most_common(1)[0]
-        if count >= 2:
-            smoothed[i] = most_common
+        # 1: BILABIAL (/p, b, m/ — intervocalic lip seal or strongly compressed onset/coda)
+        s_bi = -1.6
+        if mar < 0.048 and ((flanked_both and bilabial >= 0.38 and spread < 0.09) or bilabial >= 0.58):
+            s_bi = 1.35 + bilabial * 2.65 + (0.55 if local_valley else 0.0) - cavity * 2.2 - teeth * 1.6 - spread * 2.0
+        elif mar < 0.072 and local_valley and bilabial >= 0.40 and cavity < 0.08 and spread < 0.09:
+            s_bi = 1.15 + bilabial * 2.0
 
-    # Collapse very short isolated SIL islands (< 0.16s) inside active speech
+        # 2: LABIODENTAL (/f, v/ — lower lip tucked under upper incisors)
+        s_ld = -1.8
+        if 0.022 <= mar <= 0.185 and pucker < 0.38:
+            s_ld = -0.5 + labiodental * 3.8 + teeth * 0.85
+
+        # 3: ROUND_VOWEL (/o, u, w/ — lip rounding + horizontal contraction + oral aperture)
+        # Note: horizontal width contraction inflates MAR=vert/horiz; high pucker dominates OPEN_VOWEL
+        round_drive = pucker * 0.82 + prot * 0.26
+        s_rd = (
+            -0.85
+            + round_drive * 4.15
+            + min(mar / max(open_thresh, 0.14), 1.1) * 0.82
+            + cavity * 0.45
+            + (0.55 if pucker >= 0.45 else 0.0)
+            - spread * 1.45
+        )
+        if mar < 0.042 and cavity < 0.02:
+            s_rd -= 1.4
+
+        # 4: OPEN_VOWEL (/a, eo, ae/ — wide unrounded, unspread vertical opening + dark oral cavity)
+        open_ratio = mar / max(open_thresh, 0.13)
+        s_op = (
+            -0.95
+            + min(open_ratio, 1.45) * 2.15
+            + jaw * 0.95
+            + cavity * 0.85
+            - pucker * 2.65
+            - spread * 1.85
+        )
+
+        # 5: SPREAD_VOWEL (/i, e/ — retracted lip corners + upper teeth exposure + moderate slit)
+        in_sp_mar = 1.0 if (spread_min_mar * 0.80 <= mar <= max(0.25, p85 * 0.92)) else 0.40
+        s_sp = -0.80 + (spread * 2.15 + spread_rel * 1.25 + teeth * 0.90) * in_sp_mar - pucker * 1.85
+        if mar < 0.040:
+            s_sp -= 1.2
+
+        # 6: CLOSE_UNROUNDED (/eu/ — narrow unrounded horizontal slit, including medial Korean '스/즈/츠')
+        s_cu = -1.35
+        if 0.036 <= mar <= 0.125 and pucker < 0.22 and spread < 0.36:
+            unrounded_flat = 1.0 - abs(spread - 0.18) * 1.5
+            s_cu = 0.80 + max(0.0, unrounded_flat) * 1.25 + teeth * 0.30 - cavity * 0.45
+        elif 0.006 <= mar < 0.036 and flanked_both and pucker < 0.18 and 0.07 <= spread <= 0.30:
+            s_cu = 1.75 + spread * 2.2
+
+        # 7: PALATAL_ROUND (/sh, ch, j/ — narrow teeth-approximated trumpet aperture, distinct from open /o, u/)
+        s_pr = -1.55
+        if 0.035 <= mar <= 0.145 and 0.26 <= pucker <= 0.58 and teeth >= 0.22:
+            s_pr = 0.15 + pucker * 1.85 + prot * 0.80 + teeth * 0.95 + spread * 0.35
+
+        # 8: DENTAL_ALVEOLAR (/n, d, t, s, z, l/ — narrow neutral transition or sibilant teeth slit)
+        s_da = -0.80
+        if mar > sil_mar + 0.008 or vel >= 0.09 or teeth >= 0.25 or (flanked_both and cavity >= 0.10):
+            narrow_pref = 1.0 - min(abs(mar - 0.095) / 0.135, 1.0)
+            s_da = 0.48 + narrow_pref * 1.05 + teeth * 0.85 + vel * 0.50 - pucker * 1.15 - spread * 0.65
+
+        scores = np.array([s_sil, s_bi, s_ld, s_rd, s_op, s_sp, s_cu, s_pr, s_da], dtype=np.float32)
+        emissions[i] = scores
+
+        # Compute temperature-scaled softmax posterior over the 8 ACTIVE viseme classes
+        act_logits = scores[1:] * 1.65
+        act_logits -= float(np.max(act_logits))
+        exp_v = np.exp(act_logits)
+        active_posteriors[i] = exp_v / max(float(np.sum(exp_v)), 1e-6)
+
+    # Viterbi dynamic programming
+    dp = np.zeros((n, num_states), dtype=np.float32)
+    backptr = np.zeros((n, num_states), dtype=np.int32)
+    dp[0] = emissions[0]
+
+    for t in range(1, n):
+        # scores_mat[prev, next] = dp[t-1, prev] + TRANS_LOG_MAT[prev, next]
+        cand = dp[t - 1][:, None] + TRANS_LOG_MAT
+        best_prev = np.argmax(cand, axis=0)
+        backptr[t] = best_prev
+        dp[t] = cand[best_prev, np.arange(num_states)] + emissions[t]
+
+    path_idxs = [0] * n
+    path_idxs[-1] = int(np.argmax(dp[-1]))
+    for t in range(n - 1, 0, -1):
+        path_idxs[t - 1] = int(backptr[t, path_idxs[t]])
+
+    decoded = [ALL_STATES[idx] for idx in path_idxs]
+
+    # Resolve mid-utterance low-aperture intervals (< 0.75s between active speech) into
+    # BILABIAL stops (/p, b, m/), CLOSE_UNROUNDED slits (/ɯ/, e.g. Korean '습/스'), or DENTAL_ALVEOLAR
     fps_est = 24.0
-    if len(frames) >= 2 and frames[1]["t"] > frames[0]["t"]:
+    if n >= 2 and frames[1]["t"] > frames[0]["t"]:
         fps_est = 1.0 / (frames[1]["t"] - frames[0]["t"])
-    min_sil_frames = max(4, int(round(0.16 * fps_est)))
+    max_medial_closure_frames = max(6, int(round(0.75 * fps_est)))
 
     i = 0
-    while i < len(smoothed):
-        if smoothed[i] == "SIL":
+    while i < n:
+        if decoded[i] == "SIL":
             j = i
-            while j < len(smoothed) and smoothed[j] == "SIL":
+            while j < n and decoded[j] == "SIL":
                 j += 1
-            if i > 0 and j < len(smoothed) and (j - i) < min_sil_frames:
-                # Reclassify brief mid-speech closure as BILABIAL if bilabial score peaks, else Dental/Alveolar
-                seg_bi = max(frames[k]["bilabial_score"] for k in range(i, j))
-                repl = "BILABIAL" if seg_bi >= 0.35 else "DENTAL_ALVEOLAR"
+            if i > 0 and j < n and (j - i) <= max_medial_closure_frames:
                 for k in range(i, j):
-                    smoothed[k] = repl
+                    fk = frames[k]
+                    m_k = float(fk.get("mar", 0.0))
+                    sp_k = float(fk.get("spread_score", 0.0))
+                    pk_k = float(fk.get("pucker_score", 0.0))
+                    bi_k = float(fk.get("bilabial_score", 0.0))
+                    cav_k = float(fk.get("cavity_score", 0.0))
+                    if sp_k >= 0.075 and pk_k < 0.22 and m_k < 0.08:
+                        decoded[k] = "CLOSE_UNROUNDED"
+                    elif m_k < 0.028 and cav_k < 0.06 and sp_k < 0.075 and bi_k >= 0.34:
+                        decoded[k] = "BILABIAL"
+                    else:
+                        decoded[k] = "DENTAL_ALVEOLAR"
             i = j
         else:
             i += 1
 
-    return smoothed
+    return decoded, active_posteriors
 
 
 def _detect_syllable_peaks(frames: list[dict[str, Any]], labels: list[str]) -> dict[str, Any]:
-    """Find syllable-like aperture peaks in smoothed MAR + jaw_open envelope."""
+    """Find vocalic aperture peaks in smoothed MAR + jaw + cavity envelope."""
     n = len(frames)
     if n < 3:
-        return {"syllable_count": 0, "syllable_rate_hz": 0.0, "isochrony_cv": 0.0, "active_speech_sec": 0.0, "peak_times": []}
+        return {
+            "syllable_count": 0,
+            "syllable_rate_hz": 0.0,
+            "isochrony_cv": 0.0,
+            "active_speech_sec": 0.0,
+            "peak_times": [],
+            "peak_indices": [],
+        }
 
     dt = max(frames[1]["t"] - frames[0]["t"], 1e-3)
-    env = np.array([f["mar"] + 0.35 * f["jaw_open"] if f["detected"] else 0.0 for f in frames], dtype=np.float32)
-    kernel = np.array([0.2, 0.6, 0.2], dtype=np.float32)
+    env = np.array(
+        [
+            (f["mar"] + 0.32 * f.get("jaw_open", 0.0) + 0.12 * f.get("cavity_score", 0.0))
+            if f["detected"]
+            else 0.0
+            for f in frames
+        ],
+        dtype=np.float32,
+    )
+    kernel = np.array([0.22, 0.56, 0.22], dtype=np.float32)
     smooth_env = np.convolve(env, kernel, mode="same")
 
     active_mask = np.array([lbl != "SIL" for lbl in labels], dtype=bool)
     active_speech_sec = float(np.sum(active_mask) * dt)
     if active_speech_sec <= 0.05:
-        return {"syllable_count": 0, "syllable_rate_hz": 0.0, "isochrony_cv": 0.0, "active_speech_sec": 0.0, "peak_times": []}
+        return {
+            "syllable_count": 0,
+            "syllable_rate_hz": 0.0,
+            "isochrony_cv": 0.0,
+            "active_speech_sec": 0.0,
+            "peak_times": [],
+            "peak_indices": [],
+        }
 
     active_vals = smooth_env[active_mask]
-    baseline = float(np.percentile(active_vals, 25))
-    peak_floor = baseline + max(0.035, (float(np.max(active_vals)) - baseline) * 0.22)
-    min_gap_frames = max(2, int(round(0.14 / dt)))
+    baseline = float(np.percentile(active_vals, 22))
+    peak_floor = max(0.065, baseline + max(0.032, (float(np.max(active_vals)) - baseline) * 0.20))
+    min_gap_frames = max(2, int(round(0.135 / dt)))
 
     peak_idxs: list[int] = []
     for i in range(1, n - 1):
@@ -395,6 +407,7 @@ def _detect_syllable_peaks(frames: list[dict[str, Any]], labels: list[str]) -> d
         "isochrony_cv": round(cv, 3),
         "active_speech_sec": round(active_speech_sec, 3),
         "peak_times": peak_times,
+        "peak_indices": peak_idxs,
     }
 
 
@@ -410,18 +423,22 @@ def _reconstruct_phonetic_string(segments: list[dict[str, Any]]) -> str:
 
 
 def _align_phrase_to_segments(text: str, active_segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Evenly align estimated utterance words across active viseme segments."""
+    """Align estimated utterance words across active viseme segments weighted by duration."""
     if not active_segments:
         return []
     words = [w for w in text.replace(",", " ").replace("?", " ").replace(".", " ").split() if w.strip()]
     if not words:
         words = [text]
 
-    aligned: list[dict[str, Any]] = []
-    seg_count = len(active_segments)
+    total_dur = sum(max(s["duration_sec"], 0.04) for s in active_segments) or 1.0
     word_count = len(words)
+    cum_dur = 0.0
+    aligned: list[dict[str, Any]] = []
+
     for idx, seg in enumerate(active_segments):
-        word_idx = min(word_count - 1, int(idx * word_count / max(seg_count, 1)))
+        mid_ratio = (cum_dur + max(seg["duration_sec"], 0.04) * 0.5) / total_dur
+        cum_dur += max(seg["duration_sec"], 0.04)
+        word_idx = min(word_count - 1, int(mid_ratio * word_count))
         aligned.append({
             "index": idx,
             "start_sec": seg["start_sec"],
@@ -449,13 +466,13 @@ def analyze_visemes_and_estimate(
     summary: dict[str, Any],
     roi_buffers: dict[int, np.ndarray],
     language_hint: str = "auto",
+    context_hint: str = "",
 ) -> dict[str, Any]:
-    """Run viseme segmentation, prosody analysis, and local language/phrase estimation."""
-    labels = _classify_frame_visemes(frames)
+    """Run 9-state Viterbi viseme decoding, bigram phonotactics, and Soft-DTW estimation."""
+    labels, active_posteriors = _decode_viterbi_and_posteriors(frames)
     for f, lbl in zip(frames, labels):
         f["viseme"] = lbl
 
-    # Merge consecutive frames into timed segments
     segments: list[dict[str, Any]] = []
     n = len(frames)
     dt = (frames[1]["t"] - frames[0]["t"]) if n >= 2 else (1.0 / max(summary.get("fps", 24.0), 1.0))
@@ -475,9 +492,15 @@ def analyze_visemes_and_estimate(
         avg_mar = float(np.mean([c["mar"] for c in chunk]))
         avg_pucker = float(np.mean([c["pucker_score"] for c in chunk]))
         avg_spread = float(np.mean([c["spread_score"] for c in chunk]))
+
         conf = 0.58
         if lbl != "SIL":
-            conf = min(0.93, 0.56 + min(duration_sec, 0.4) * 0.45 + min(summary.get("detected_ratio", 0.5), 1.0) * 0.18)
+            act_idx = STATE_TO_IDX[lbl] - 1
+            mean_post = float(np.mean(active_posteriors[i:j, act_idx])) if act_idx >= 0 else 0.45
+            conf = min(
+                0.95,
+                0.48 + mean_post * 0.34 + min(duration_sec, 0.35) * 0.25 + min(summary.get("detected_ratio", 0.5), 1.0) * 0.12,
+            )
 
         meta = VISEME_META[lbl]
         segments.append({
@@ -501,26 +524,34 @@ def analyze_visemes_and_estimate(
         i = j
 
     prosody = _detect_syllable_peaks(frames, labels)
+    peak_indices = prosody.pop("peak_indices", [])
+    syllable_draft = reconstruct_syllable_draft(frames, peak_indices)
 
-    # Non-SIL viseme sequence for DTW & phonotactic language scoring
     active_segments = [s for s in segments if s["viseme"] != "SIL"]
-    # Collapse ultra-brief single-frame transition artifacts when building the DTW sequence
-    # while keeping crisp BILABIAL/LABIODENTAL closures.
     dtw_seq: list[str] = []
     for s in active_segments:
         v = s["viseme"]
-        if v in ("DENTAL_ALVEOLAR", "CLOSE_UNROUNDED") and s["duration_sec"] < 0.07:
+        if v in ("DENTAL_ALVEOLAR", "CLOSE_UNROUNDED") and s["duration_sec"] < 0.065:
             continue
         if dtw_seq and dtw_seq[-1] == v:
             continue
         dtw_seq.append(v)
     obs_seq = dtw_seq if dtw_seq else [s["viseme"] for s in active_segments]
 
-    total_active_frames = max(sum(1 for l in labels if l != "SIL"), 1)
-    viseme_counts = Counter(l for l in labels if l != "SIL")
+    active_frame_indices = [idx for idx, lbl in enumerate(labels) if lbl != "SIL"]
+    obs_active_post = (
+        active_posteriors[active_frame_indices]
+        if active_frame_indices
+        else np.zeros((0, len(ACTIVE_VISEMES)), dtype=np.float32)
+    )
+
+    total_active_frames = max(len(active_frame_indices), 1)
+    viseme_counts = Counter(labels[idx] for idx in active_frame_indices)
     viseme_ratios = {k: round(viseme_counts.get(k, 0) / total_active_frames, 4) for k in VISEME_META if k != "SIL"}
 
-    # Compute articulatory language logits
+    # Extract anchor counts & phonotactic bigrams from deduplicated observed sequence
+    obs_bi_count = sum(1 for v in obs_seq if v == "BILABIAL")
+    obs_rd_count = sum(1 for v in obs_seq if v in ("ROUND_VOWEL", "PALATAL_ROUND"))
     ld_ratio = viseme_ratios.get("LABIODENTAL", 0.0)
     rd_ratio = viseme_ratios.get("ROUND_VOWEL", 0.0)
     cu_ratio = viseme_ratios.get("CLOSE_UNROUNDED", 0.0)
@@ -528,104 +559,143 @@ def analyze_visemes_and_estimate(
     sp_ratio = viseme_ratios.get("SPREAD_VOWEL", 0.0)
     bi_ratio = viseme_ratios.get("BILABIAL", 0.0)
     pr_ratio = viseme_ratios.get("PALATAL_ROUND", 0.0)
+
     spread_max = float(summary.get("spread_max", 0.0))
     pucker_max = float(summary.get("pucker_max", 0.0))
+    teeth_max = float(summary.get("teeth_max", 0.0))
+    cavity_max = float(summary.get("cavity_max", 0.0))
+    obs_ld_present = ld_ratio >= 0.045 or float(summary.get("labiodental_max", 0.0)) >= 0.50
     cv = prosody["isochrony_cv"]
 
-    # Base priors balanced across major languages
+    bigrams = Counter(zip(obs_seq, obs_seq[1:])) if len(obs_seq) >= 2 else Counter()
+    ko_ending_bigrams = (
+        bigrams[("BILABIAL", "CLOSE_UNROUNDED")]
+        + bigrams[("CLOSE_UNROUNDED", "BILABIAL")]
+        + bigrams[("BILABIAL", "SPREAD_VOWEL")]
+    )
+
     logits: dict[str, float] = {
-        "ko": 0.90,
+        "ko": 0.88,
         "en": 0.85,
         "ja": 0.50,
         "zh": 0.45,
         "es": 0.40,
     }
-    reasons: list[str] = []
+    tagged_reasons: list[tuple[str, str]] = []
 
-    if ld_ratio >= 0.05 or summary.get("labiodental_max", 0.0) >= 0.52:
-        logits["en"] += 1.45
+    if obs_ld_present:
+        logits["en"] += 1.50
         logits["es"] += 0.65
         logits["zh"] += 0.55
-        logits["ko"] -= 0.70
+        logits["ko"] -= 0.75
         logits["ja"] -= 0.85
-        reasons.append(f"순치 마찰음(f/v) 조음 흔적(프레임 비율 {ld_ratio*100:.1f}%)이 뚜렷해 영어·중국어·스페인어 가능성이 높습니다.")
+        tagged_reasons.append(("en", f"순치 마찰음(f/v) 조음 패턴(비율 {ld_ratio*100:.1f}%)이 뚜렷해 영어·스페인어·중국어 가능성이 높습니다."))
     else:
         logits["ko"] += 0.35
         logits["ja"] += 0.25
-        reasons.append("뚜렷한 순치 마찰음(f/v)이 관찰되지 않아 한국어·일본어 등 비순치 언어권과 부합합니다.")
+        tagged_reasons.append(("ko", "뚜렷한 순치 마찰음(f/v)이 관찰되지 않아 한국어·일본어 등 비순치 언어권과 부합합니다."))
 
-    if cu_ratio >= 0.08:
+    if cu_ratio >= 0.095 or ko_ending_bigrams >= 2:
         logits["ko"] += 0.85
-        logits["ja"] += 0.30
-        reasons.append(f"입술을 당기지 않고 좁게 유지하는 평순 고모음('으' 계열, {cu_ratio*100:.1f}%) 패턴이 감지되었습니다.")
+        logits["ja"] += 0.28
+        tagged_reasons.append((
+            "ko",
+            f"평순 고모음('으' 계열 {cu_ratio*100:.1f}%) 및 양순-평순 연쇄(-습니/-합니 계열) 조음 전이가 포착되었습니다.",
+        ))
 
     if cv <= 0.34 and prosody["syllable_count"] >= 3:
         logits["ko"] += 0.65
-        logits["ja"] += 0.50
+        logits["ja"] += 0.52
         logits["es"] += 0.30
-        reasons.append(f"음절 간격 변동계수(CV={cv:.2f})가 비교적 균일해 음절박자 언어(한국어·일본어 등) 리듬에 가깝습니다.")
+        tagged_reasons.append(("ko", f"음절 간격 변동계수(CV={cv:.2f})가 균일해 음절박자 언어(한국어·일본어 등) 운율에 가깝습니다."))
     elif cv >= 0.36 and prosody["syllable_count"] >= 3:
-        logits["en"] += 0.90
-        reasons.append(f"음절 간격 변동계수(CV={cv:.2f})가 높아 강세박자 언어(영어 등)의 리듬 특성을 보입니다.")
+        logits["en"] += 0.92
+        tagged_reasons.append(("en", f"음절 간격 변동계수(CV={cv:.2f})가 높아 강세박자 언어(영어 등)의 운율 특성을 보입니다."))
 
-    if sp_ratio >= 0.24 and spread_max >= 0.75 and pucker_max >= 0.85:
+    if (sp_ratio >= 0.22 and spread_max >= 0.72 and pucker_max >= 0.82) or (teeth_max >= 0.45 and spread_max >= 0.70):
         logits["en"] += 1.05
-        reasons.append(f"강한 평순 펼침(Spread 최대 {spread_max:.2f}, 비율 {sp_ratio*100:.1f}%)과 원순 오므림(Pucker 최대 {pucker_max:.2f}) 대비가 뚜렷합니다.")
+        tagged_reasons.append((
+            "en",
+            f"강한 평순 펼침(Spread 최대 {spread_max:.2f})·상악 치아 노출({teeth_max*100:.0f}%)과 원순 오므림({pucker_max:.2f}) 대비가 뚜렷합니다.",
+        ))
     elif rd_ratio >= 0.14 and sp_ratio >= 0.12:
         logits["ko"] += 0.30
         logits["zh"] += 0.25
-        reasons.append(f"원순 모음({rd_ratio*100:.1f}%)과 평순 모음({sp_ratio*100:.1f}%)의 교차 전환이 활발합니다.")
+        tagged_reasons.append(("any", f"원순 모음({rd_ratio*100:.1f}%)과 평순 모음({sp_ratio*100:.1f}%)의 교차 전환이 활발합니다."))
 
     if bi_ratio >= 0.13:
-        logits["ko"] += 0.50
-        logits["en"] += 0.10
-        reasons.append(f"양순 폐쇄음(ㅁ/ㅂ/ㅍ · p/b/m) 접촉 구간({bi_ratio*100:.1f}%)이 반복적으로 나타납니다.")
+        logits["ko"] += 0.48
+        logits["en"] += 0.12
+        tagged_reasons.append(("any", f"양순 폐쇄음(ㅁ/ㅂ/ㅍ · p/b/m) 접촉 구간({bi_ratio*100:.1f}%, {obs_bi_count}회)이 명확히 관측됩니다."))
 
     if pr_ratio >= 0.04:
-        logits["en"] += 0.30
-        logits["zh"] += 0.30
+        logits["en"] += 0.28
+        logits["zh"] += 0.32
 
     if op_ratio >= 0.30:
         logits["es"] += 0.20
         if spread_max < 0.72:
             logits["ko"] += 0.25
 
-    # Match observed viseme sequence against multilingual lexicon to refine language & speech estimate
+    # Score candidate utterances (built-in G2V lexicon + optional user custom candidates)
+    custom_entries = parse_custom_candidates(context_hint, default_lang=language_hint)
+    candidate_pool = custom_entries + COMPILED_LEXICON
+
     lex_matches: list[dict[str, Any]] = []
-    if obs_seq:
-        for entry in VISEME_LEXICON:
-            dist = _weighted_edit_distance(obs_seq, entry["seq"])
-            sim = max(0.05, 1.0 - dist)
-            len_ratio = min(len(obs_seq), len(entry["seq"])) / max(len(obs_seq), len(entry["seq"]))
-            score = sim * 0.80 + len_ratio * 0.20
+    if obs_seq and obs_active_post.shape[0] > 0:
+        for entry in candidate_pool:
+            soft_sim = soft_posterior_dtw_similarity(obs_active_post, entry["idxs"])
+            nw_sim = discrete_nw_similarity(obs_seq, entry["seq"])
+            anc_sim = anchor_prosody_consistency(
+                obs_syllables=prosody["syllable_count"],
+                obs_bi_count=obs_bi_count,
+                obs_ld_present=obs_ld_present,
+                obs_rd_count=obs_rd_count,
+                entry=entry,
+            )
+            combined_dtw = 0.52 * soft_sim + 0.26 * nw_sim + 0.22 * anc_sim
+            if entry.get("is_custom"):
+                combined_dtw = min(0.99, combined_dtw + 0.08)
+
             lex_matches.append({
                 "lang": entry["lang"],
                 "text": entry["text"],
                 "translation_ko": entry["translation_ko"],
                 "roman": entry["roman"],
+                "is_custom": entry.get("is_custom", False),
                 "seq_len": len(entry["seq"]),
-                "dtw_similarity": round(score, 4),
+                "dtw_similarity": round(combined_dtw, 4),
+                "soft_dtw": round(soft_sim, 4),
+                "anchor_sim": round(anc_sim, 4),
             })
+
         best_by_lang: dict[str, float] = {}
         for m in lex_matches:
+            if m["is_custom"]:
+                continue
             lg = m["lang"]
             best_by_lang[lg] = max(best_by_lang.get(lg, 0.0), m["dtw_similarity"])
         for lg, best_sim in best_by_lang.items():
-            logits[lg] += best_sim * 1.45
+            if lg in logits:
+                logits[lg] += best_sim * 1.55
 
     if language_hint in LANG_META:
         logits[language_hint] += 2.6
-        reasons.insert(0, f"사용자가 지정한 언어 힌트({LANG_META[language_hint]['name_ko']})를 우선 가중 반영했습니다.")
+        tagged_reasons.insert(0, ("hint", f"사용자가 지정한 언어 힌트({LANG_META[language_hint]['name_ko']})를 우선 가중 반영했습니다."))
 
     probs = _softmax_dict(logits)
     ranked_langs = sorted(probs.items(), key=lambda kv: kv[1], reverse=True)
     primary_lang_code, primary_lang_prob = ranked_langs[0]
+    tagged_reasons.sort(
+        key=lambda tr: 0 if tr[0] == "hint" else (1 if tr[0] == primary_lang_code else (2 if tr[0] == "any" else 3))
+    )
+    reasons = [txt for _, txt in tagged_reasons]
 
-    # Pick top speech candidates prioritized by top languages + DTW similarity
-    if obs_seq:
+    if obs_seq and lex_matches:
         def candidate_score(item: dict[str, Any]) -> float:
             lang_w = probs.get(item["lang"], 0.1)
-            return item["dtw_similarity"] * 0.72 + lang_w * 0.45
+            custom_bonus = 0.12 if item["is_custom"] else 0.0
+            return item["dtw_similarity"] * 0.76 + lang_w * 0.36 + custom_bonus
 
         ranked_phrases = sorted(lex_matches, key=candidate_score, reverse=True)
         seen_texts: set[str] = set()
@@ -634,13 +704,14 @@ def analyze_visemes_and_estimate(
             if item["text"] in seen_texts:
                 continue
             seen_texts.add(item["text"])
+            raw_sc = candidate_score(item)
             unique_candidates.append({
                 "text": item["text"],
                 "language_code": item["lang"],
-                "language_name_ko": LANG_META[item["lang"]]["name_ko"],
+                "language_name_ko": LANG_META.get(item["lang"], LANG_META["ko"])["name_ko"],
                 "translation_ko": item["translation_ko"],
                 "roman": item["roman"],
-                "confidence": round(min(0.89, max(0.24, candidate_score(item))), 2),
+                "confidence": round(min(0.93, max(0.24, raw_sc)), 2),
                 "dtw_similarity": item["dtw_similarity"],
             })
             if len(unique_candidates) >= 4:
@@ -648,12 +719,14 @@ def analyze_visemes_and_estimate(
 
         best = unique_candidates[0]
         phonetic_reading = _reconstruct_phonetic_string(active_segments)
-        mar_range = summary.get("mar_range", 0.0)
-        mar_max = summary.get("mar_max", 0.0)
+        mar_range = float(summary.get("mar_range", 0.0))
+        mar_max = float(summary.get("mar_max", 0.0))
+
+        # True silent / head-turning non-speech guard backed by oral cavity & vowel activity
         is_low_speech = (
             mar_range < 0.045
-            or ((op_ratio + sp_ratio) < 0.05 and mar_max < 0.19)
-            or (prosody["syllable_count"] <= 1 and mar_max < 0.16)
+            or ((op_ratio + sp_ratio) < 0.05 and mar_max < 0.19 and cavity_max < 0.08)
+            or (prosody["syllable_count"] <= 1 and mar_max < 0.16 and cavity_max < 0.08)
         )
 
         if is_low_speech:
@@ -661,18 +734,22 @@ def analyze_visemes_and_estimate(
             translation_ko = primary_text
             speech_conf = 0.28
             notes = (
-                "영상 전반에 걸쳐 명확한 개구·평순 모음 움직임이 감지되지 않았습니다(MAR 최대 "
-                f"{mar_max:.3f}). 정면에서 입모양을 또렷하게 발음한 영상이나 Gemini API 키를 연결해 재분석해 보세요."
+                "구강 개방 음영 및 개구·평순 모음 움직임이 거의 감지되지 않았습니다(MAR 최대 "
+                f"{mar_max:.3f}, 구강 개방도 {cavity_max:.2f}). 정면에서 입모양을 또렷하게 발음한 영상이나 Gemini API 키를 연결해 재분석해 보세요."
             )
             aligned = _align_phrase_to_segments("무발화", active_segments[:4])
             alternatives = []
+            syllable_draft = ""
         else:
             primary_text = best["text"]
             translation_ko = best["translation_ko"]
             speech_conf = best["confidence"]
+            mode_note = (
+                "사용자 후보 문장 G2V 매칭 및 " if custom_entries else ""
+            )
             notes = (
-                "로컬 MediaPipe 3D 비젬 동역학과 다국어 비젬 사전(DTW 편집 거리)으로 추정한 후보입니다. "
-                "임의의 자유 문장이나 고정밀 문맥 추론이 필요하면 우측 상단 'AI 엔진 설정'에서 Gemini API 키를 연결하세요."
+                f"{mode_note}3D 포즈 보정 입술 동역학, 치아·구강 픽셀 단서, 9-상태 Viterbi 및 연속 Soft-DTW로 추정한 결과입니다. "
+                "사전 외 자유 문장 판독은 우측 상단 'AI 엔진 설정'에서 Gemini 4 VLM 키를 연결하거나 힌트 칸에 후보 문장(쉼표 구분)을 입력하면 정확도가 더욱 높아집니다."
             )
             aligned = _align_phrase_to_segments(primary_text, active_segments)
             alternatives = unique_candidates[1:4]
@@ -708,6 +785,7 @@ def analyze_visemes_and_estimate(
         "primary_text": primary_text,
         "translation_ko": translation_ko,
         "phonetic_reading": phonetic_reading,
+        "syllable_draft": syllable_draft,
         "confidence": round(speech_conf, 2),
         "alternatives": alternatives,
         "notes": notes,
@@ -720,4 +798,11 @@ def analyze_visemes_and_estimate(
         "language_estimation": language_estimation,
         "speech_estimation": speech_estimation,
         "aligned_segments": aligned,
+        "active_posteriors": obs_active_post,
+        "obs_anchors": {
+            "syllables": prosody["syllable_count"],
+            "bilabial_count": obs_bi_count,
+            "labiodental_present": obs_ld_present,
+            "round_count": obs_rd_count,
+        },
     }

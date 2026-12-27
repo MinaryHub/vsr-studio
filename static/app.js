@@ -125,6 +125,8 @@
   const primarySpeechText = el("primarySpeechText");
   const translationRow = el("translationRow");
   const translationText = el("translationText");
+  const syllableDraftRow = el("syllableDraftRow");
+  const syllableDraftText = el("syllableDraftText");
   const phoneticReadingText = el("phoneticReadingText");
   const speakBtn = el("speakBtn");
   const syncPlaySpeakBtn = el("syncPlaySpeakBtn");
@@ -538,6 +540,11 @@
           const headers = { "Content-Type": "application/json" };
           if (state.apiKey) headers["X-Gemini-Api-Key"] = state.apiKey;
           try {
+            const seLocal = data.speech_estimation || {};
+            const localHyps = [
+              seLocal.primary_text ? `${seLocal.primary_text} (${Math.round((seLocal.confidence || 0) * 100)}%)` : "",
+              ...(seLocal.alternatives || []).map((a) => `${a.text} (${Math.round((a.confidence || 0) * 100)}%)`),
+            ].filter(Boolean);
             const gemRes = await fetch("/api/gemini-analyze", {
               method: "POST",
               headers,
@@ -547,6 +554,8 @@
                 context_hint: contextHintInput.value.trim(),
                 kinematics_summary: data.kinematics_summary,
                 viseme_segments: data.viseme_segments,
+                syllable_draft: seLocal.syllable_draft || "",
+                local_hypotheses: localHyps,
                 contact_sheet_b64: data.contact_sheet_b64,
                 keyframe_images_b64: data.keyframe_images_b64,
               }),
@@ -601,8 +610,8 @@
 
     analyzeBtn.disabled = true;
     setProgress(1, 22, "오디오 트랙을 제거하고 24 FPS 정속 비디오로 변환 중…");
-    const t2 = setTimeout(() => setProgress(2, 58, "MediaPipe 3D 입술 랜드마크 및 비젬 동역학 계측 중…"), 700);
-    const t3 = setTimeout(() => setProgress(3, 86, "사용 언어 및 발화 문장을 추정하고 있습니다…"), 2200);
+    const t2 = setTimeout(() => setProgress(2, 58, "3D 포즈 보정 입술 랜드마크 및 치아·돌출 단서 계측 중…"), 700);
+    const t3 = setTimeout(() => setProgress(3, 86, "9-상태 Viterbi 및 G2V Soft-DTW로 언어·발화 추정 중…"), 2200);
 
     try {
       const res = await fetch("/api/analyze", {
@@ -697,8 +706,8 @@
     const se = data.speech_estimation;
     const isGemini = data.analysis_engine === "gemini_hybrid";
     engineUsedBadge.textContent = isGemini
-      ? `${data.model_used} + MediaPipe 3D`
-      : "MediaPipe 3D 로컬 조음 엔진";
+      ? `${data.model_used} + G2V 교차검증`
+      : "3D Viterbi + G2V Soft-DTW";
     engineUsedBadge.classList.toggle("gemini", isGemini);
 
     primarySpeechText.textContent = se.primary_text || "-";
@@ -707,6 +716,12 @@
       translationText.textContent = se.translation_ko;
     } else {
       translationRow.hidden = true;
+    }
+    if (se.syllable_draft) {
+      syllableDraftRow.hidden = false;
+      syllableDraftText.textContent = se.syllable_draft;
+    } else {
+      syllableDraftRow.hidden = true;
     }
     phoneticReadingText.textContent = se.phonetic_reading || "-";
     speechConfidenceText.textContent = `추정 신뢰도 ${Math.round((se.confidence || 0) * 100)}%`;
@@ -732,11 +747,17 @@
     }
 
     // Summary stat chips
+    const teethPct = Math.round((ks.teeth_max || 0) * 100);
+    const cavityPct = Math.round((ks.cavity_max || 0) * 100);
+    const protPct = Math.round((ks.protrusion_max || 0) * 100);
     kinematicsStatsRow.innerHTML = `
       <span class="stat-chip">감지율 ${Math.round((ks.detected_ratio || 0) * 100)}%</span>
       <span class="stat-chip">음절 ${ks.syllable_count || 0}개</span>
       <span class="stat-chip">속도 ${(ks.syllable_rate_hz || 0).toFixed(1)} Hz</span>
       <span class="stat-chip">MAR 폭 ${(ks.mar_range || 0).toFixed(3)}</span>
+      <span class="stat-chip">3D 돌출 ${protPct}%</span>
+      <span class="stat-chip">치아 노출 ${teethPct}%</span>
+      <span class="stat-chip">구강 개방 ${cavityPct}%</span>
     `;
 
     renderFilmstrip(data.viseme_segments || []);

@@ -1,4 +1,4 @@
-"""MediaPipe Tasks 3D facial/lip landmark & blendshape kinematic tracker."""
+"""MediaPipe Tasks 3D pose-compensated & appearance-aware lip kinematic tracker."""
 
 from __future__ import annotations
 
@@ -51,15 +51,98 @@ def _clamp01(value: float) -> float:
     return float(max(0.0, min(1.0, value)))
 
 
-def _dist(p1: tuple[float, float], p2: tuple[float, float]) -> float:
+def _dist2d(p1: tuple[float, float], p2: tuple[float, float]) -> float:
     return float(math.hypot(p1[0] - p2[0], p1[1] - p2[1]))
+
+
+def _dist3d(p1: tuple[float, float, float], p2: tuple[float, float, float]) -> float:
+    dx = p1[0] - p2[0]
+    dy = p1[1] - p2[1]
+    dz = p1[2] - p2[2]
+    return float(math.sqrt(dx * dx + dy * dy + dz * dz))
+
+
+def _normalize_illumination_bgr(frame_bgr: np.ndarray, clahe: Any) -> np.ndarray:
+    """Apply gentle LAB L-channel CLAHE so shadowed lips & teeth gain clear contrast."""
+    lab = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    l_eq = clahe.apply(l_ch)
+    # Blend 55% CLAHE + 45% original L to avoid over-amplifying sensor noise
+    l_mix = cv2.addWeighted(l_ch, 0.45, l_eq, 0.55, 0)
+    return cv2.cvtColor(cv2.merge((l_mix, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+
+def _analyze_inner_mouth_pixels(
+    frame_bgr: np.ndarray,
+    landmarks: list[Any],
+    mar: float,
+) -> tuple[float, float]:
+    """Measure upper-teeth exposure and dark oral cavity opening inside INNER_LIP_INDICES.
+
+    Calibrates thresholds against local outer-vermilion / perioral brightness so
+    lighting and skin-tone differences do not skew teeth or cavity detection.
+    """
+    if mar < 0.022:
+        return 0.0, 0.0
+
+    h, w = frame_bgr.shape[:2]
+    inner_pts = np.array(
+        [[int(round(landmarks[i].x * w)), int(round(landmarks[i].y * h))] for i in INNER_LIP_INDICES],
+        dtype=np.int32,
+    )
+    outer_pts = np.array(
+        [[int(round(landmarks[i].x * w)), int(round(landmarks[i].y * h))] for i in OUTER_LIP_INDICES],
+        dtype=np.int32,
+    )
+
+    x1 = max(0, int(outer_pts[:, 0].min()) - 2)
+    y1 = max(0, int(outer_pts[:, 1].min()) - 2)
+    x2 = min(w, int(outer_pts[:, 0].max()) + 3)
+    y2 = min(h, int(outer_pts[:, 1].max()) + 3)
+    if x2 - x1 < 6 or y2 - y1 < 4:
+        return 0.0, 0.0
+
+    sub_bgr = frame_bgr[y1:y2, x1:x2]
+    sub_h, sub_w = sub_bgr.shape[:2]
+    inner_shifted = inner_pts - np.array([[x1, y1]], dtype=np.int32)
+    outer_shifted = outer_pts - np.array([[x1, y1]], dtype=np.int32)
+
+    inner_mask = np.zeros((sub_h, sub_w), dtype=np.uint8)
+    outer_mask = np.zeros((sub_h, sub_w), dtype=np.uint8)
+    cv2.fillPoly(inner_mask, [inner_shifted], 255)
+    cv2.fillPoly(outer_mask, [outer_shifted], 255)
+    lip_ring_mask = cv2.subtract(outer_mask, inner_mask)
+
+    inner_pixels = sub_bgr[inner_mask > 0]
+    if len(inner_pixels) < 10:
+        return 0.0, 0.0
+
+    hsv = cv2.cvtColor(sub_bgr, cv2.COLOR_BGR2HSV)
+    inner_hsv = hsv[inner_mask > 0]
+    ring_hsv = hsv[lip_ring_mask > 0]
+    ref_v = float(np.median(ring_hsv[:, 2])) if len(ring_hsv) >= 10 else 135.0
+    ref_s = float(np.median(ring_hsv[:, 1])) if len(ring_hsv) >= 10 else 95.0
+
+    # Ivory/white teeth: brighter and noticeably less saturated than surrounding vermilion
+    teeth_v_thresh = max(128.0, min(195.0, ref_v * 0.96))
+    teeth_s_thresh = min(92.0, max(58.0, ref_s * 0.78))
+    teeth_mask = (inner_hsv[:, 2] >= teeth_v_thresh) & (inner_hsv[:, 1] <= teeth_s_thresh)
+    teeth_ratio = float(np.mean(teeth_mask))
+
+    # Deep oral cavity shadow: substantially darker than vermilion skin
+    dark_v_thresh = max(38.0, min(88.0, ref_v * 0.48))
+    dark_ratio = float(np.mean(inner_hsv[:, 2] <= dark_v_thresh))
+
+    teeth_score = _clamp01(teeth_ratio / 0.24)
+    cavity_score = _clamp01(dark_ratio / 0.38)
+    return round(teeth_score, 4), round(cavity_score, 4)
 
 
 def _crop_aligned_mouth_roi(
     frame_bgr: np.ndarray,
     landmarks: list[Any],
-    out_w: int = 160,
-    out_h: int = 112,
+    out_w: int = 192,
+    out_h: int = 136,
 ) -> np.ndarray:
     """Crop a stabilized, head-roll-aligned Mouth ROI around the outer lips."""
     h, w = frame_bgr.shape[:2]
@@ -74,11 +157,10 @@ def _crop_aligned_mouth_roi(
     lip_w = float(pts[:, 0].max() - pts[:, 0].min())
     lip_h = float(pts[:, 1].max() - pts[:, 1].min())
 
-    # Expand generously around the lips with fixed output aspect ratio
-    crop_w = max(lip_w * 1.9, lip_h * 2.5, 48.0)
+    crop_w = max(lip_w * 1.88, lip_h * 2.45, 52.0)
     crop_h = crop_w * (out_h / out_w)
 
-    if abs(angle_deg) > 1.5 and abs(angle_deg) < 40.0:
+    if abs(angle_deg) > 1.2 and abs(angle_deg) < 42.0:
         rot = cv2.getRotationMatrix2D((float(center[0]), float(center[1])), angle_deg, 1.0)
         rotated = cv2.warpAffine(
             frame_bgr,
@@ -119,44 +201,112 @@ def _encode_jpeg_b64(img_bgr: np.ndarray, quality: int = 86) -> str:
     return base64.b64encode(buf.tobytes()).decode("ascii")
 
 
-def _build_contact_sheet(
-    rois_with_ts: list[tuple[float, np.ndarray]],
+def _select_extremum_keyframes(
+    frames: list[dict[str, Any]],
+    roi_buffers: dict[int, np.ndarray],
+    p10_mar: float,
     max_tiles: int = 36,
+) -> list[tuple[float, str, np.ndarray]]:
+    """Select chronological mouth ROIs preserving articulatory extrema.
+
+    Always prioritizes local MAR peaks (vowel nuclei), local MAR minima/bilabial
+    closures (/p, b, m/), pucker peaks (/o, u, w/), and labiodental/teeth peaks (/f, v, s/)
+    so critical consonant closures are never skipped by uniform subsampling.
+    """
+    candidates = [
+        f for f in frames
+        if f["detected"] and f["frame_idx"] in roi_buffers
+        and (f["mar"] > p10_mar + 0.012 or f["velocity"] > 0.07 or f["pucker_score"] > 0.24 or f["bilabial_score"] > 0.45)
+    ]
+    if len(candidates) < 10:
+        candidates = [f for f in frames if f["detected"] and f["frame_idx"] in roi_buffers]
+    if not candidates:
+        return []
+
+    def cue_tag(f: dict[str, Any]) -> str:
+        if f.get("labiodental_score", 0.0) >= 0.42:
+            return "LD"
+        if f.get("bilabial_score", 0.0) >= 0.55 and f["mar"] < 0.065:
+            return "BI"
+        if f.get("pucker_score", 0.0) >= 0.42:
+            return "RD"
+        if f.get("spread_score", 0.0) >= 0.35 and f["mar"] >= 0.07:
+            return "SP"
+        if f["mar"] >= 0.16:
+            return "OP"
+        return ""
+
+    if len(candidates) <= max_tiles:
+        return [(f["t"], cue_tag(f), roi_buffers[f["frame_idx"]]) for f in candidates]
+
+    priority_set: set[int] = set()
+    n = len(candidates)
+    for i in range(1, n - 1):
+        m_prev, m_cur, m_next = candidates[i - 1]["mar"], candidates[i]["mar"], candidates[i + 1]["mar"]
+        p_cur = candidates[i]["pucker_score"]
+        bi_cur = candidates[i]["bilabial_score"]
+        ld_cur = candidates[i]["labiodental_score"]
+        # Vowel aperture peak
+        if m_cur >= m_prev and m_cur >= m_next and m_cur > p10_mar + 0.04:
+            priority_set.add(i)
+        # Consonant closure valley
+        elif m_cur <= m_prev and m_cur <= m_next and (bi_cur >= 0.45 or m_prev > m_cur + 0.03 or m_next > m_cur + 0.03):
+            priority_set.add(i)
+        # Rounding or labiodental peak
+        elif (p_cur >= 0.48 and p_cur >= candidates[i - 1]["pucker_score"] and p_cur >= candidates[i + 1]["pucker_score"]) or ld_cur >= 0.42:
+            priority_set.add(i)
+
+    chosen_idxs = sorted(priority_set)
+    if len(chosen_idxs) > max_tiles:
+        pick = np.linspace(0, len(chosen_idxs) - 1, max_tiles).round().astype(int)
+        chosen_idxs = [chosen_idxs[int(k)] for k in pick]
+    elif len(chosen_idxs) < max_tiles:
+        uniform = [int(k) for k in np.linspace(0, n - 1, max_tiles).round().astype(int)]
+        merged = sorted(set(chosen_idxs).union(uniform))
+        if len(merged) > max_tiles:
+            # Keep priority extrema first, fill remaining slots evenly
+            rem_needed = max_tiles - len(chosen_idxs)
+            extras = [u for u in uniform if u not in priority_set]
+            if extras and rem_needed > 0:
+                epick = np.linspace(0, len(extras) - 1, min(rem_needed, len(extras))).round().astype(int)
+                chosen_idxs = sorted(set(chosen_idxs).union(extras[int(k)] for k in epick))
+        else:
+            chosen_idxs = merged
+
+    return [(candidates[i]["t"], cue_tag(candidates[i]), roi_buffers[candidates[i]["frame_idx"]]) for i in chosen_idxs]
+
+
+def _build_contact_sheet(
+    rois_with_meta: list[tuple[float, str, np.ndarray]],
     cols: int = 6,
 ) -> tuple[bytes, str]:
-    """Assemble chronological mouth ROI crops into a timestamped contact sheet JPEG."""
-    if not rois_with_ts:
+    """Assemble chronological mouth ROI crops into a high-clarity timestamped contact sheet JPEG."""
+    if not rois_with_meta:
         return b"", ""
 
-    if len(rois_with_ts) > max_tiles:
-        idxs = np.linspace(0, len(rois_with_ts) - 1, max_tiles).round().astype(int)
-        chosen = [rois_with_ts[int(i)] for i in idxs]
-    else:
-        chosen = rois_with_ts
-
-    tile_w, tile_h = 160, 112
+    tile_w, tile_h = 192, 136
     pad = 6
-    rows = math.ceil(len(chosen) / cols)
+    rows = math.ceil(len(rois_with_meta) / cols)
     canvas_w = cols * tile_w + (cols + 1) * pad
     canvas_h = rows * tile_h + (rows + 1) * pad
     sheet = np.full((canvas_h, canvas_w, 3), (22, 26, 30), dtype=np.uint8)
 
-    for idx, (ts_sec, roi) in enumerate(chosen):
+    for idx, (ts_sec, tag, roi) in enumerate(rois_with_meta):
         r = idx // cols
         c = idx % cols
         x = pad + c * (tile_w + pad)
         y = pad + r * (tile_h + pad)
         tile = cv2.resize(roi, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
 
-        # Dark subtle stamp band in top-left corner for exact visual time reading
-        label = f"{ts_sec:.2f}s"
-        cv2.rectangle(tile, (4, 4), (62, 22), (16, 20, 24), -1)
+        label = f"{ts_sec:.2f}s" + (f" {tag}" if tag else "")
+        box_w = 84 if tag else 58
+        cv2.rectangle(tile, (4, 4), (4 + box_w, 22), (16, 20, 24), -1)
         cv2.putText(
             tile,
             label,
             (8, 17),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
+            0.41,
             (240, 244, 248),
             1,
             cv2.LINE_AA,
@@ -164,11 +314,25 @@ def _build_contact_sheet(
         sheet[y : y + tile_h, x : x + tile_w] = tile
         cv2.rectangle(sheet, (x, y), (x + tile_w - 1, y + tile_h - 1), (62, 72, 82), 1)
 
-    ok, buf = cv2.imencode(".jpg", sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    ok, buf = cv2.imencode(".jpg", sheet, [int(cv2.IMWRITE_JPEG_QUALITY), 89])
     if not ok:
         return b"", ""
     raw = buf.tobytes()
     return raw, base64.b64encode(raw).decode("ascii")
+
+
+def _edge_preserving_smooth_1d(vals: list[float], preserve_minima_below: float | None = None) -> list[float]:
+    """3-tap bilateral/Gaussian smooth that removes 1-frame landmark noise while keeping stop closures."""
+    n = len(vals)
+    if n < 3:
+        return list(vals)
+    out = list(vals)
+    for i in range(1, n - 1):
+        v = vals[i]
+        if preserve_minima_below is not None and v <= preserve_minima_below and v <= vals[i - 1] and v <= vals[i + 1]:
+            continue
+        out[i] = 0.22 * vals[i - 1] + 0.56 * v + 0.22 * vals[i + 1]
+    return out
 
 
 def ensure_model_downloaded(model_path: Path) -> Path:
@@ -203,12 +367,7 @@ def create_face_landmarker(
 
 
 def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]:
-    """Track frame-by-frame 3D lip landmarks, blendshapes, and Mouth ROIs.
-
-    Returns normalized polygon contours, scale-invariant articulatory features,
-    speaker-relative composite scores, a timestamped contact sheet JPEG, and
-    keyframe crop thumbnails.
-    """
+    """Track frame-by-frame 3D pose-compensated lip landmarks, blendshapes, and Mouth ROIs."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"영상을 열 수 없습니다: {video_path}")
@@ -219,6 +378,7 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
 
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
     frames_out: list[dict[str, Any]] = []
     roi_buffers: dict[int, np.ndarray] = {}
     last_ts_ms = -1
@@ -236,7 +396,8 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
             ts_ms = max(last_ts_ms + 1, int(round(ts_sec * 1000.0)))
             last_ts_ms = ts_ms
 
-            rgb = np.ascontiguousarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+            norm_bgr = _normalize_illumination_bgr(frame_bgr, clahe)
+            rgb = np.ascontiguousarray(cv2.cvtColor(norm_bgr, cv2.COLOR_BGR2RGB))
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
             result = landmarker.detect_for_video(mp_img, ts_ms)
 
@@ -249,6 +410,11 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
                     "outer_mar": 0.0,
                     "lip_width_norm": 0.0,
                     "lip_height_norm": 0.0,
+                    "protrusion_raw": 0.0,
+                    "protrusion_score": 0.0,
+                    "teeth_score": 0.0,
+                    "cavity_score": 0.0,
+                    "head_yaw": 0.0,
                     "jaw_open": 0.0,
                     "pucker_score": 0.0,
                     "spread_score": 0.0,
@@ -265,23 +431,37 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
 
             lms = result.face_landmarks[0]
 
-            def px(idx: int) -> tuple[float, float]:
-                return (float(lms[idx].x * w), float(lms[idx].y * h))
+            def p3(idx: int) -> tuple[float, float, float]:
+                return (float(lms[idx].x * w), float(lms[idx].y * h), float(lms[idx].z * w))
 
-            eye_dist = max(_dist(px(33), px(263)), 1.0)
+            # 3D Euclidean distances provide perspective & head-turn invariance
+            eye_dist_3d = max(_dist3d(p3(33), p3(263)), 1.0)
             inner_vert = (
-                _dist(px(13), px(14))
-                + _dist(px(82), px(87))
-                + _dist(px(312), px(317))
+                _dist3d(p3(13), p3(14))
+                + _dist3d(p3(82), p3(87))
+                + _dist3d(p3(312), p3(317))
             ) / 3.0
-            inner_horiz = max(_dist(px(78), px(308)), 1.0)
-            outer_horiz = max(_dist(px(61), px(291)), 1.0)
-            outer_vert = _dist(px(0), px(17))
+            inner_horiz = max(_dist3d(p3(78), p3(308)), 1.0)
+            outer_horiz = max(_dist3d(p3(61), p3(291)), 1.0)
+            outer_vert = _dist3d(p3(0), p3(17))
 
             mar = inner_vert / inner_horiz
             outer_mar = outer_vert / outer_horiz
-            lip_width_norm = outer_horiz / eye_dist
-            lip_height_norm = outer_vert / eye_dist
+            lip_width_norm = outer_horiz / eye_dist_3d
+            lip_height_norm = outer_vert / eye_dist_3d
+
+            # 3D forward lip protrusion relative to rigid mid-facial plane (subnasale 2 & chin 152)
+            # Avoiding moving mouth corners (61, 291) prevents cheek-wrap artifacts during smiling
+            lip_center_z = (lms[13].z + lms[14].z + lms[0].z + lms[17].z) * 0.25
+            rigid_ref_z = (lms[2].z + lms[152].z) * 0.5
+            protrusion_raw = ((rigid_ref_z - lip_center_z) * w) / eye_dist_3d
+
+            # Head yaw asymmetry ratio (-1..+1; >0.22 indicates noticeable sideways rotation)
+            d_left = abs(float(lms[1].x - lms[234].x))
+            d_right = abs(float(lms[454].x - lms[1].x))
+            head_yaw = (d_left - d_right) / max(d_left + d_right, 1e-4)
+
+            teeth_score, cavity_score = _analyze_inner_mouth_pixels(norm_bgr, lms, mar)
 
             bs_map: dict[str, float] = {k: 0.0 for k in KEY_BLENDSHAPES}
             if result.face_blendshapes:
@@ -303,7 +483,7 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
                 round(min(1.0, max(ys) + pad_y), 4),
             ]
 
-            roi = _crop_aligned_mouth_roi(frame_bgr, lms, out_w=160, out_h=112)
+            roi = _crop_aligned_mouth_roi(frame_bgr, lms, out_w=192, out_h=136)
             roi_buffers[frame_idx] = roi
 
             frames_out.append({
@@ -314,6 +494,11 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
                 "outer_mar": round(outer_mar, 4),
                 "lip_width_norm": round(lip_width_norm, 4),
                 "lip_height_norm": round(lip_height_norm, 4),
+                "protrusion_raw": round(protrusion_raw, 4),
+                "protrusion_score": 0.0,
+                "teeth_score": teeth_score,
+                "cavity_score": cavity_score,
+                "head_yaw": round(head_yaw, 4),
                 "jaw_open": 0.0,
                 "pucker_score": 0.0,
                 "spread_score": 0.0,
@@ -334,31 +519,61 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
     detected_count = len(detected_frames)
 
     if detected_count > 0:
-        widths = np.array([f["lip_width_norm"] for f in detected_frames], dtype=np.float32)
+        # Edge-preserving smooth on raw MAR to suppress 1-px jitter while keeping stop closures
+        det_mars_smoothed = _edge_preserving_smooth_1d(
+            [f["mar"] for f in detected_frames],
+            preserve_minima_below=0.058,
+        )
+        for f, sm_mar in zip(detected_frames, det_mars_smoothed):
+            f["mar"] = round(sm_mar, 4)
+
+        # Estimate neutral width & protrusion from frontal-pose frames first
+        frontal = [f for f in detected_frames if abs(f["head_yaw"]) < 0.22]
+        ref_pool = frontal if len(frontal) >= 6 else detected_frames
+
+        widths = np.array([f["lip_width_norm"] for f in ref_pool], dtype=np.float32)
+        prots = np.array([f["protrusion_raw"] for f in ref_pool], dtype=np.float32)
         mars = np.array([f["mar"] for f in detected_frames], dtype=np.float32)
+
         median_w = float(np.median(widths))
+        p30_prot = float(np.percentile(prots, 30))
         p10_mar = float(np.percentile(mars, 10))
         p95_mar = float(np.percentile(mars, 95))
         mar_span = max(p95_mar - p10_mar, 0.08)
 
-        for idx, f in enumerate(frames_out):
+        for f in frames_out:
             if not f["detected"]:
                 continue
             bs = f["blendshapes"]
             mar = f["mar"]
             w_norm = f["lip_width_norm"]
+            yaw_abs = abs(f["head_yaw"])
+            # Down-weight 2D/3D foreshortening cues during large sideways head turns
+            pose_rel = 1.0 - _clamp01((yaw_abs - 0.16) / 0.36) * 0.78
 
             w_delta = (w_norm - median_w) / max(median_w, 0.25)
+            prot_delta = f["protrusion_raw"] - p30_prot
+            protrusion_score = _clamp01((prot_delta / 0.032) * pose_rel)
+
             pucker_bs = max(bs.get("mouthPucker", 0.0), bs.get("mouthFunnel", 0.0) * 0.92)
             spread_bs = (
                 (bs.get("mouthStretchLeft", 0.0) + bs.get("mouthStretchRight", 0.0)) * 0.5
                 + (bs.get("mouthSmileLeft", 0.0) + bs.get("mouthSmileRight", 0.0)) * 0.35
             )
-            width_contract = _clamp01(-w_delta / 0.18)
-            width_expand = _clamp01(w_delta / 0.16)
+            width_contract = _clamp01(-w_delta / 0.175) * pose_rel
+            width_expand = _clamp01(w_delta / 0.155) * pose_rel
 
-            pucker_score = _clamp01(pucker_bs * 0.72 + width_contract * 0.58)
-            spread_score = _clamp01(spread_bs * 0.65 + width_expand * 0.68)
+            # Fuse blendshape rounding + width contraction + 3D forward protrusion
+            pucker_score = _clamp01(
+                pucker_bs * 0.56 * pose_rel + width_contract * 0.48 + protrusion_score * 0.26
+            )
+            # If mouth is completely sealed with zero oral cavity during head rotation, suppress phantom rounding
+            if mar < 0.045 and f["cavity_score"] < 0.02 and yaw_abs > 0.20:
+                pucker_score *= 0.25
+
+            spread_score = _clamp01(
+                spread_bs * 0.58 + width_expand * 0.62 + f["teeth_score"] * 0.18
+            )
 
             press = (bs.get("mouthPressLeft", 0.0) + bs.get("mouthPressRight", 0.0)) * 0.5
             close_bs = bs.get("mouthClose", 0.0)
@@ -366,29 +581,45 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
             roll_l = bs.get("mouthRollLower", 0.0)
             shrug_l = bs.get("mouthShrugLower", 0.0)
 
-            bilabial_closure = 1.0 if mar < 0.055 else _clamp01((0.095 - mar) / 0.04)
+            no_cavity_bonus = 1.0 if (f["cavity_score"] < 0.05 and f["teeth_score"] < 0.08) else 0.55
+            unspread_factor = 0.45 if (spread_score >= 0.08 or w_delta > 0.030) else 1.0
+            bilabial_closure = 1.0 if mar < 0.052 else _clamp01((0.088 - mar) / 0.036)
             bilabial_score = _clamp01(
-                bilabial_closure * (0.45 + 0.65 * press + 0.45 * close_bs + 0.35 * roll_u)
+                bilabial_closure
+                * no_cavity_bonus
+                * unspread_factor
+                * (0.36 + 1.25 * press + 0.55 * close_bs + 0.40 * roll_u)
             )
 
-            in_ld_band = 1.0 if (0.025 <= mar <= 0.175) else 0.25
-            labiodental_raw = max(roll_l * 1.15, shrug_l * 0.95) * in_ld_band
+            in_ld_band = 1.0 if (0.022 <= mar <= 0.18) else 0.25
+            # Upper teeth touching rolled lower lip enhances labiodental confidence (/f, v/)
+            ld_base = max(roll_l * 1.12, shrug_l * 0.92) + f["teeth_score"] * (0.28 if roll_l > 0.15 else 0.0)
+            labiodental_raw = ld_base * in_ld_band
             if pucker_score > 0.38:
                 labiodental_raw *= 0.25
             labiodental_score = _clamp01(labiodental_raw)
 
             mar_rel = _clamp01((mar - p10_mar) / mar_span)
-            jaw_open = _clamp01(bs.get("jawOpen", 0.0) * 0.65 + min(mar / 0.45, 1.0) * 0.55)
-            # Blend slight dynamic cue
+            jaw_open = _clamp01(
+                bs.get("jawOpen", 0.0) * 0.58 + min(mar / 0.44, 1.0) * 0.48 + f["cavity_score"] * 0.20
+            )
             if mar < 0.045 and jaw_open > 0.12:
                 jaw_open = min(jaw_open, 0.22)
 
+            f["protrusion_score"] = round(protrusion_score, 4)
             f["pucker_score"] = round(pucker_score, 4)
             f["spread_score"] = round(spread_score, 4)
             f["bilabial_score"] = round(bilabial_score, 4)
             f["labiodental_score"] = round(labiodental_score, 4)
             f["jaw_open"] = round(jaw_open, 4)
             f["mar_rel"] = round(mar_rel, 4)
+
+        # Light temporal smoothing on pucker & spread curves
+        sm_puck = _edge_preserving_smooth_1d([f["pucker_score"] for f in detected_frames])
+        sm_spr = _edge_preserving_smooth_1d([f["spread_score"] for f in detected_frames])
+        for f, pk, sp in zip(detected_frames, sm_puck, sm_spr):
+            f["pucker_score"] = round(pk, 4)
+            f["spread_score"] = round(sp, 4)
 
         # Compute smoothed lip articulatory velocity across detected neighbors
         prev_f: dict[str, Any] | None = None
@@ -403,25 +634,22 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
                 d_mar = abs(f["mar"] - prev_f["mar"]) / dt
                 d_w = abs(f["lip_width_norm"] - prev_f["lip_width_norm"]) / dt
                 d_p = abs(f["pucker_score"] - prev_f["pucker_score"]) / dt
-                vel = _clamp01((d_mar * 1.4 + d_w * 0.9 + d_p * 0.6) / 4.0)
+                vel = _clamp01((d_mar * 1.45 + d_w * 0.85 + d_p * 0.6) / 4.0)
                 f["velocity"] = round(vel, 4)
             prev_f = f
 
-        # Identify active speech window to build an informative contact sheet
-        active_rois: list[tuple[float, np.ndarray]] = []
-        for f in frames_out:
-            fi = f["frame_idx"]
-            if fi in roi_buffers and (f["mar"] > p10_mar + 0.015 or f["velocity"] > 0.08 or f["pucker_score"] > 0.25):
-                active_rois.append((f["t"], roi_buffers[fi]))
-        if len(active_rois) < 12:
-            active_rois = [(f["t"], roi_buffers[f["frame_idx"]]) for f in detected_frames if f["frame_idx"] in roi_buffers]
-
-        contact_sheet_bytes, contact_sheet_b64 = _build_contact_sheet(active_rois, max_tiles=36, cols=6)
+        extremum_rois = _select_extremum_keyframes(frames_out, roi_buffers, p10_mar, max_tiles=36)
+        contact_sheet_bytes, contact_sheet_b64 = _build_contact_sheet(extremum_rois, cols=6)
 
         mar_values = [f["mar"] for f in detected_frames]
         pucker_values = [f["pucker_score"] for f in detected_frames]
         spread_values = [f["spread_score"] for f in detected_frames]
         ld_values = [f["labiodental_score"] for f in detected_frames]
+        prot_values = [f["protrusion_score"] for f in detected_frames]
+        teeth_values = [f["teeth_score"] for f in detected_frames]
+        cavity_values = [f["cavity_score"] for f in detected_frames]
+        yaw_values = [abs(f["head_yaw"]) for f in detected_frames]
+
         summary = {
             "total_frames": total_frames,
             "detected_frames": detected_count,
@@ -438,6 +666,11 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
             "pucker_max": round(float(max(pucker_values)), 4),
             "spread_max": round(float(max(spread_values)), 4),
             "labiodental_max": round(float(max(ld_values)), 4),
+            "protrusion_max": round(float(max(prot_values)), 4),
+            "teeth_max": round(float(max(teeth_values)), 4),
+            "teeth_mean": round(float(np.mean(teeth_values)), 4),
+            "cavity_max": round(float(max(cavity_values)), 4),
+            "head_yaw_max": round(float(max(yaw_values)), 4),
             "median_lip_width_norm": round(median_w, 4),
         }
     else:
@@ -458,17 +691,21 @@ def extract_lip_kinematics(video_path: Path, model_path: Path) -> dict[str, Any]
             "pucker_max": 0.0,
             "spread_max": 0.0,
             "labiodental_max": 0.0,
+            "protrusion_max": 0.0,
+            "teeth_max": 0.0,
+            "teeth_mean": 0.0,
+            "cavity_max": 0.0,
+            "head_yaw_max": 0.0,
             "median_lip_width_norm": 0.0,
         }
 
-    # Build fast lookup encoder for thumbnails requested by viseme analyzer
     keyframe_crops: dict[int, str] = {}
     if detected_count > 0:
         sample_idxs = np.linspace(0, detected_count - 1, min(48, detected_count)).round().astype(int)
         for s_i in sample_idxs:
             fi = detected_frames[int(s_i)]["frame_idx"]
             if fi in roi_buffers:
-                keyframe_crops[fi] = _encode_jpeg_b64(roi_buffers[fi], quality=82)
+                keyframe_crops[fi] = _encode_jpeg_b64(roi_buffers[fi], quality=84)
 
     return {
         "summary": summary,
@@ -486,5 +723,5 @@ def encode_roi_thumbnail(roi_buffers: dict[int, np.ndarray], frame_idx: int) -> 
         if not roi_buffers:
             return ""
         nearest = min(roi_buffers.keys(), key=lambda k: abs(k - frame_idx))
-        return _encode_jpeg_b64(roi_buffers[nearest], quality=82)
-    return _encode_jpeg_b64(roi_buffers[frame_idx], quality=82)
+        return _encode_jpeg_b64(roi_buffers[nearest], quality=84)
+    return _encode_jpeg_b64(roi_buffers[frame_idx], quality=84)

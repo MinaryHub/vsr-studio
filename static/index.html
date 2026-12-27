@@ -157,8 +157,8 @@
           </select>
         </div>
         <div class="option-field option-grow">
-          <label for="contextHintInput" class="field-label">상황·주제 힌트 <span class="label-hint">(선택 · Gemini VLM 추론 정확도 향상)</span></label>
-          <input type="text" id="contextHintInput" class="text-input" placeholder="예: 인사말, 인터뷰 답변, 카페 주문 등" maxlength="120" />
+          <label for="contextHintInput" class="field-label">후보 문장 또는 상황 힌트 <span class="label-hint">(선택 · 쉼표로 후보 구분 시 G2V 정밀 매칭)</span></label>
+          <input type="text" id="contextHintInput" class="text-input" placeholder="예: 아이스 아메리카노 주세요, 계산해 주세요 / 또는 카페 주문" maxlength="240" />
         </div>
         <div class="option-action">
           <button type="button" id="analyzeBtn" class="btn btn-primary btn-lg" disabled>
@@ -185,8 +185,8 @@
         </div>
         <div class="progress-steps">
           <span class="pstep" id="pstep1">01 오디오 제거 · CFR 정규화</span>
-          <span class="pstep" id="pstep2">02 MediaPipe 3D 입술·비젬 추출</span>
-          <span class="pstep" id="pstep3">03 언어 및 발화 문장 추정</span>
+          <span class="pstep" id="pstep2">02 3D 입술·치아·돌출 단서 추출</span>
+          <span class="pstep" id="pstep3">03 Viterbi · Soft-DTW 언어/발화 추정</span>
         </div>
       </div>
     </section>
@@ -196,17 +196,17 @@
       <article class="overview-item">
         <span class="overview-num mono">01</span>
         <h3>물리적 무음 정규화</h3>
-        <p>업로드한 영상이나 카메라 녹화본에서 <code>ffmpeg -an</code>으로 오디오 트랙을 완전히 제거한 뒤 24 FPS 정속 비디오로 변환합니다.</p>
+        <p>업로드 영상과 카메라 녹화본에서 오디오를 완전히 배제하고 조명 대비(CLAHE) 및 24 FPS 정속 프레임을 정규화합니다.</p>
       </article>
       <article class="overview-item">
         <span class="overview-num mono">02</span>
-        <h3>3D 입술·비젬 동역학 계측</h3>
-        <p>MediaPipe FaceLandmarker가 40개 내·외곽 입술 랜드마크와 블렌드셰이프를 프레임 단위로 추적해 MAR·원순·평순·양순 폐쇄를 분리합니다.</p>
+        <h3>3D 포즈 보정 & 구강 픽셀 계측</h3>
+        <p>3D 유클리드 거리와 머리 회전(Yaw) 보정, 3D 입술 돌출도, 구강 내부 치아 노출·암부 개방도를 결합해 오탐을 차단합니다.</p>
       </article>
       <article class="overview-item">
         <span class="overview-num mono">03</span>
-        <h3>사용 언어 및 발화 문장 추정</h3>
-        <p>로컬 비젬 DTW 사전 엔진으로 즉시 추정하며, Gemini API 키를 연결하면 Gemini 4 VLM이 자유 문장과 동형입모양 후보를 정밀 판독합니다.</p>
+        <h3>9-상태 Viterbi & G2V Soft-DTW</h3>
+        <p>자모 음운변동이 반영된 다국어 G2V 컴파일러와 연속 확률 Soft-DTW로 판독하며, Gemini 4 VLM 연결 시 자유 문장을 교차 검증합니다.</p>
       </article>
     </section>
 
@@ -280,6 +280,10 @@
             <p id="translationRow" class="translation-line" hidden>
               <span class="trans-label">한국어 의미</span>
               <span id="translationText">-</span>
+            </p>
+            <p id="syllableDraftRow" class="phonetic-line" hidden>
+              <span class="trans-label">음절 조음 초안</span>
+              <span id="syllableDraftText" class="mono">-</span>
             </p>
             <p class="phonetic-line">
               <span class="trans-label">시각 음소 열</span>

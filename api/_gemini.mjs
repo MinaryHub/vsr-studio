@@ -16,6 +16,8 @@ export const LIP_READ_SCHEMA = {
   type: "object",
   properties: {
     detected_speech: { type: "boolean" },
+    observed_syllable_count: { type: "integer" },
+    visual_phoneme_trace: { type: "string" },
     language_code: { type: "string" },
     language_name_ko: { type: "string" },
     language_confidence: { type: "number" },
@@ -69,6 +71,8 @@ export const LIP_READ_SCHEMA = {
   },
   required: [
     "detected_speech",
+    "observed_syllable_count",
+    "visual_phoneme_trace",
     "language_code",
     "language_name_ko",
     "language_confidence",
@@ -173,47 +177,52 @@ function buildPrompt(payload) {
   const visemeRatios = ks.viseme_ratios || {};
   const segments = Array.isArray(payload.viseme_segments) ? payload.viseme_segments : [];
   const lines = [];
-  for (const seg of segments.slice(0, 40)) {
+  for (const seg of segments.slice(0, 44)) {
     if (seg.viseme === "SIL") continue;
     lines.push(
       `- ${Number(seg.start_sec || 0).toFixed(2)}s~${Number(seg.end_sec || 0).toFixed(2)}s: ` +
         `${seg.viseme} (${seg.label_ko || ""}, ${seg.phonemes_ko || ""} / ${seg.phonemes_en || ""}), ` +
-        `MAR=${Number(seg.avg_mar || 0).toFixed(3)}, pucker=${Number(seg.avg_pucker || 0).toFixed(2)}`,
+        `MAR=${Number(seg.avg_mar || 0).toFixed(3)}, pucker=${Number(seg.avg_pucker || 0).toFixed(2)}, spread=${Number(seg.avg_spread || 0).toFixed(2)}`,
     );
   }
   const timelineStr = lines.length ? lines.join("\n") : "(활성 발화 세그먼트 없음)";
   const langHint = payload.language_hint && payload.language_hint !== "auto" ? payload.language_hint : "자동 감지(지정 안 됨)";
   const ctxHint = (payload.context_hint || "").trim() || "없음";
+  const syllableDraft = (payload.syllable_draft || "").trim() || "(없음)";
+  const localHyps = Array.isArray(payload.local_hypotheses) && payload.local_hypotheses.length
+    ? payload.local_hypotheses.join(" / ")
+    : "없음";
 
   return `당신은 세계 최고 수준의 시각 음성인식(Visual Speech Recognition, 독화술·입모양 판독) 및 조음 음성학 전문가입니다.
-제공된 이미지는 오디오 없이 추출된 시간순 입술 영역(Mouth ROI) 콘택트 시트와 주요 키프레임입니다.
+제공된 이미지는 개구 극대점(모음 핵)·양순 폐쇄 극소점(ㅁ/ㅂ/ㅍ)·원순(오/우)·순치(f/v) 극점을 보존해 시간순 정렬한 고해상도 입술(Mouth ROI) 콘택트 시트와 주요 키프레임입니다.
 
-[분석 목표]
-오직 화자의 입술 개폐, 입꼬리 펼침/오므림, 치아 노출, 양순 폐쇄(ㅁ/ㅂ/ㅍ), 순치 마찰(f/v), 턱 움직임, 표정/문맥 단서만을 바탕으로:
-1. 화자가 사용하는 언어를 추정하고 확률 분포와 조음 음성학적 근거를 제시하세요.
-2. 화자가 말하는 문장(발화 내용)을 가장 자연스럽게 추정하세요.
-3. 동형입모양(homophene) 가능성을 고려해 대안 후보 2~4개를 함께 제시하세요.
-4. 타임스탬프 구간별 단어/조음 단서를 정렬하세요.
-5. 모든 설명, 근거, 번역, 주의사항은 반드시 한국어로 작성하세요.
+[2단계 조음 판독 절차 (Chain-of-Phonetics)]
+1단계: 먼저 \`observed_syllable_count\`와 \`visual_phoneme_trace\`에 영상 속 실제 입술 움직임(양순 폐쇄 횟수·시점, 원순 돌출 시점, 치아 노출 평순 시점, 개구 모음 횟수)을 시간순으로 정확히 기록하세요.
+2단계: 1단계의 양순 폐쇄(ㅁ/ㅂ/ㅍ) 위치 및 음절 수와 모순되지 않는 가장 자연스러운 발화 문장을 \`primary_text\`로 추론하고, 동형입모양(homophene) 대안 후보 3개를 \`alternatives\`에 제시하세요.
+- 로컬 Soft-DTW 상위 후보가 실제 입모양 프레임과 일치하면 채택·보정하고, 영상이 사전 외 자유 문장이라면 로컬 후보에 얽매이지 말고 실제 입모양과 문맥에 맞는 자유 문장을 추론하세요.
+- 모든 설명, 근거, 번역, 주의사항은 반드시 한국어로 작성하세요.
 
-[MediaPipe 3D 입술 동역학 계측 데이터]
-- 영상 길이: ${Number(ks.duration_sec || 0).toFixed(2)}초 (${Number(ks.fps || 16).toFixed(1)} FPS 샘플링)
-- 입 벌림(MAR) 범위: min=${Number(ks.mar_min || 0).toFixed(3)}, max=${Number(ks.mar_max || 0).toFixed(3)}, mean=${Number(ks.mar_mean || 0).toFixed(3)}
-- 원순(Pucker) 최대: ${Number(ks.pucker_max || 0).toFixed(2)}, 평순(Spread) 최대: ${Number(ks.spread_max || 0).toFixed(2)}, 순치(f/v) 최대: ${Number(ks.labiodental_max || 0).toFixed(2)}
-- 추정 음절 수: ${ks.syllable_count || 0}개, 음절 속도: ${Number(ks.syllable_rate_hz || 0).toFixed(2)} Hz, 음절 간격 변동계수(CV): ${Number(ks.isochrony_cv || 0).toFixed(3)}
+[3D 포즈 보정 입술 동역학 & 구강 픽셀 계측치]
+- 영상 길이: ${Number(ks.duration_sec || 0).toFixed(2)}초 (${Number(ks.fps || 24).toFixed(1)} FPS 샘플링)
+- 입 벌림(MAR): min=${Number(ks.mar_min || 0).toFixed(3)}, max=${Number(ks.mar_max || 0).toFixed(3)}, range=${Number(ks.mar_range || 0).toFixed(3)}
+- 원순(Pucker) 최대: ${Number(ks.pucker_max || 0).toFixed(2)}, 3D 입술 돌출(Protrusion) 최대: ${Number(ks.protrusion_max || 0).toFixed(2)}
+- 평순(Spread) 최대: ${Number(ks.spread_max || 0).toFixed(2)}, 순치(f/v) 최대: ${Number(ks.labiodental_max || 0).toFixed(2)}
+- 상악 치아 노출(Teeth) 최대: ${Number(ks.teeth_max || 0).toFixed(2)}, 구강 암부 개방(Cavity) 최대: ${Number(ks.cavity_max || 0).toFixed(2)}, 머리 회전(Yaw) 최대: ${Number(ks.head_yaw_max || 0).toFixed(2)}
+- 검출 음절 핵: ${ks.syllable_count || 0}개, 속도: ${Number(ks.syllable_rate_hz || 0).toFixed(2)} Hz, 간격 변동계수(CV): ${Number(ks.isochrony_cv || 0).toFixed(3)}
+- 음절별 시각 조음 초안: ${syllableDraft}
 - 비젬 프레임 비율: ${JSON.stringify(visemeRatios)}
+- 로컬 Soft-DTW 참고 가설: ${localHyps}
 
-[비젬 타임라인]
+[Viterbi 비젬 타임라인]
 ${timelineStr}
 
 [사용자 추가 정보]
 - 언어 힌트: ${langHint}
-- 상황/주제 힌트: ${ctxHint}
+- 상황/후보 문장 힌트: ${ctxHint}
 
 [응답 규칙]
 - 반드시 지정된 JSON 스키마만 출력하세요.
-- language_code는 ISO 639-1 소문자(예: ko, en, ja, zh, es)로 작성하세요.
-- 무음 입모양 추정 특성상 과신하지 말고, 입모양이 불분명하거나 동형입모양이 많으면 현실적인 confidence(0.25~0.88)를 부여하고 notes에 한계와 근거를 솔직히 명시하세요.`;
+- language_code는 ISO 639-1 소문자(예: ko, en, ja, zh, es)로 작성하세요.`;
 }
 
 export async function analyzeWithGeminiPayload(apiKey, payload) {
